@@ -1,0 +1,230 @@
+<style>
+  #record,
+  #export,
+  .tab,
+  #msg,
+  #home,
+  .bottom,
+  #followRow,
+  #axes input {
+    display: none !important;
+  }
+  #axes label,
+  .sync #axes label {
+    padding: 7px 0;
+    margin: 0;
+    border-bottom: 1px solid #e7eeec;
+  }
+  #axes {
+    margin: 10px 0 18px;
+  }
+  aside > div.row:first-child {
+    margin-bottom: 13px;
+  }
+  #capturePanel {
+    border-top: 1px solid #dbe5e4;
+    padding-top: 16px;
+  }
+  #capturePanel button {
+    width: 100%;
+    font-weight: 600;
+    min-height: 41px;
+    margin-top: 10px;
+  }
+  #capturePanel small {
+    display: block;
+    line-height: 1.55;
+    margin-top: 7px;
+  }
+  #capturePanel details {
+    margin-top: 12px;
+    font-size: 13px;
+  }
+  #capturePanel summary {
+    cursor: pointer;
+    color: #526562;
+  }
+  #capturePanel pre {
+    max-height: 175px;
+    overflow: auto;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    font: 12px/1.6 monospace;
+    background: #f1f5f5;
+    padding: 9px;
+    border-radius: 6px;
+  }
+  #runState {
+    font-weight: 600;
+    color: #08796a;
+  }
+  #startRun {
+    background: #08796a;
+    color: white;
+  }
+  #stopRun {
+    background: #b63e35;
+    color: white;
+  }
+  #confirmRun {
+    background: #954b12;
+    color: white;
+  }
+  #prompt {
+    color: #814810;
+    margin: 10px 0 0;
+    font-size: 13px;
+    line-height: 1.6;
+  }
+  #terminalError {
+    color: #ac352c;
+    overflow-wrap: anywhere;
+    margin-top: 7px;
+  }
+  #capturePanel [hidden] {
+    display: none !important;
+  }
+</style>
+<section id="capturePanel">
+  <div class="row">
+    <h2>实机联合采集</h2>
+    <span id="runState" class="push" role="status">连接中</span>
+  </div>
+  <small id="runNote">双摄先开始录像，确认遥操作后同步记录运动日志。</small>
+  <button id="startRun" disabled>●　开始采集</button>
+  <div id="prompt" hidden>
+    请核对左侧腕摄与右侧主摄，支撑好从臂，清空运动范围，手离开从臂和夹口。确认后，对齐通过将立即上力跟随。
+    <button id="confirmRun">确认开始遥操并记录关节</button>
+  </div>
+  <button id="stopRun" hidden>■　停止采集</button>
+  <!-- REVIEW -->
+  <div id="terminalError" role="alert"></div>
+  <details id="logBox">
+    <summary>查看原命令输出和保存位置</summary>
+    <pre id="termLog"></pre>
+  </details>
+</section>
+<script>
+  ;(() => {
+    if (location.hash !== '#live') history.replaceState(null, '', '#live')
+    const el = (id) => document.getElementById(id)
+    const key = '__KEY__'
+    const cmd = 'python scripts/DualArmLab/so101.py video --teleop'
+    let run = 0,
+      active = false,
+      pending = false,
+      serial = 0
+    document.title = 'DualArmLab · 实机联合采集'
+    const guide = el('guide')
+    guide.querySelectorAll('p').forEach((p, i) => {
+      if (i) p.remove()
+    })
+    guide.insertAdjacentHTML(
+      'beforeend',
+      '<p><b>开始采集</b>　运行原有联合采集命令。出现预览后，在本页确认启动真机遥操。确认前只录视频。</p><p><b>停止采集</b>　向本轮命令发送 Ctrl+C。等程序退出，查看原命令输出，核对卸力及文件保存情况。关闭页面不会停止命令，重新打开桌面入口可找回停止按钮。</p><p>原目录为 ~/dualarmlab-videos/ 和 ~/dualarmlab-logs/teleop/。</p>',
+    )
+    // REVIEW_JS
+    function show(s) {
+      run = s.run
+      active = s.active
+      const out = s.output
+      const failed =
+        out.includes('双摄录像中断') || out.includes('录像异常') || out.includes('无法确认从臂已卸力')
+      const finished = !active && s.code !== null
+      const problem = failed || (finished && s.code !== 0)
+      const teleop = out.includes('开始跟随。') && !out.includes('已核对从臂的六个关节均已卸力')
+      el('runState').textContent = s.stopping
+        ? '正在收尾'
+        : problem
+          ? '程序异常'
+          : s.waiting
+            ? '双摄录制中'
+            : active
+              ? teleop
+                ? '联合采集中'
+                : s.confirmed
+                  ? '遥操启动中'
+                  : '正在启动'
+              : finished
+                ? '命令已结束'
+                : '待采集'
+      el('runNote').textContent = s.stopping
+        ? '请等待原程序退出，核对卸力及保存结果。'
+        : s.waiting
+          ? '双摄已就绪。确认后才会开始记录关节。'
+          : active
+            ? '停止请点击下方按钮。关闭页面不会停止命令。'
+            : finished
+              ? '展开下方输出，核对本轮记录和退出信息。'
+              : '双摄先开始录像，确认遥操作后同步记录运动日志。'
+      el('startRun').hidden = active
+      el('startRun').disabled = false
+      el('stopRun').hidden = !active
+      el('stopRun').disabled = s.stopping
+      el('prompt').hidden = !s.waiting || failed
+      el('terminalError').textContent = problem
+        ? active
+          ? '双摄异常，请立即停止采集并检查原程序输出。'
+          : '请检查原命令输出，退出码 ' + s.code
+        : ''
+      if (problem) {
+        const detail = out.match(/双摄录像中断。([^\r\n]+)/)
+        if (detail) el('terminalError').textContent = detail[1] + (active ? ' 请停止采集。' : '')
+      }
+      reviewState(s)
+      const log = el('termLog'),
+        text = cmd + '\n' + out
+      if (finished && log.dataset.done !== String(run)) {
+        el('logBox').open = true
+        log.dataset.done = String(run)
+      }
+      if (s.confirmed && !teleop && active && log.dataset.align !== String(run)) {
+        el('logBox').open = true
+        log.dataset.align = String(run)
+      }
+      if (log.textContent !== text) {
+        log.textContent = text
+        if (problem) el('logBox').open = true
+        log.scrollTop = log.scrollHeight
+      }
+    }
+    async function request(action) {
+      const id = ++serial
+      if (action !== 'status') pending = true
+      try {
+        const res = await fetch('/' + action, {
+          method: action === 'status' ? 'GET' : 'POST',
+          headers: { 'X-Bridge': key, 'X-Run': String(run) },
+          cache: 'no-store',
+          signal: AbortSignal.timeout(4000),
+        })
+        const s = await res.json()
+        if (id !== serial) return
+        if (!res.ok) throw Error(s.error || '原程序未响应')
+        show(s)
+      } catch (e) {
+        if (id !== serial) return
+        el('terminalError').textContent = '无法确认执行状态，请检查原程序或重新打开桌面入口。' + e.message
+        el('startRun').disabled = true
+        el('prompt').hidden = true
+      } finally {
+        if (action !== 'status') pending = false
+      }
+    }
+    for (const action of ['start', 'confirm', 'stop'])
+      el(action + 'Run').onclick = () => {
+        if (!pending) request(action)
+      }
+    addEventListener('beforeunload', (e) => {
+      if (active || pending) {
+        e.preventDefault()
+        e.returnValue = ''
+      }
+    })
+    async function poll() {
+      if (!pending) await request('status')
+      setTimeout(poll, active ? 350 : 1000)
+    }
+    poll()
+  })()
+</script>

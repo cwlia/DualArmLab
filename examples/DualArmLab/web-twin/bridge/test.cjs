@@ -1,0 +1,113 @@
+const { chromium } = require('playwright')
+const { spawn } = require('node:child_process')
+const fs = require('node:fs')
+const { once } = require('node:events')
+const assert = require('node:assert/strict')
+;(async () => {
+  const root = fs.mkdtempSync('/tmp/bridge-test-')
+  const server = spawn('python', ['-B', __dirname + '/fixture_server.py', root], {
+    stdio: ['ignore', 'pipe', 'inherit'],
+  })
+  let browser
+  try {
+    const url = (await once(server.stdout, 'data'))[0].toString().trim()
+    browser = await chromium.launch({ args: ['--enable-unsafe-swiftshader'] })
+    const p = await browser.newPage({ viewport: { width: 1366, height: 768 } })
+    const errors = []
+    p.on('pageerror', (e) => {
+      errors.push(e.message)
+      console.error(e.message)
+    })
+    p.setDefaultTimeout(12000)
+    await p.goto(url, { waitUntil: 'domcontentloaded' })
+    await p.waitForSelector('body.sync')
+    const token = await p.evaluate(
+      () =>
+        document.querySelector('script:not([src])') &&
+        [...document.scripts]
+          .map((s) => s.textContent.match(/const key\s*=\s*['"]([0-9a-f]+)['"]/))
+          .find(Boolean)[1],
+    )
+    const post = (path, run, extra = {}) =>
+      p.request.post(new URL(path, url).href, {
+        headers: { Origin: new URL(url).origin, 'X-Bridge': token, 'X-Run': String(run), ...extra },
+      })
+    assert.equal((await post('/start', 0, { Origin: 'https://example.org' })).status(), 403)
+    assert.equal((await post('/confirm', 0)).status(), 409)
+    const req = await p.request.post(new URL('/start', url).href)
+    assert.equal(req.status(), 403)
+    await p.waitForFunction(() => document.getElementById('waitTitle').textContent.startsWith('等待'))
+    assert.equal(await p.locator('#record').isVisible(), false)
+    await p.click('#reviewToggle')
+    await p.waitForFunction(() => document.querySelector('#reviewInfo').textContent.includes('暂无可回放'))
+    await p.click('#closeReview')
+    await p.click('#startRun')
+    await p.waitForSelector('#stopRun')
+    assert.equal((await post('/start', 1)).status(), 409)
+    assert.equal((await post('/discard', 1)).status(), 409)
+    assert.equal((await post('/stop', 0)).status(), 409)
+    try {
+      await p.waitForSelector('#confirmRun', { timeout: 24000 })
+    } catch (e) {
+      console.log(await p.locator('#termLog').textContent())
+      throw e
+    }
+    assert.doesNotMatch(await p.innerText('#termLog'), /测试回调/)
+    await p.click('#reviewToggle')
+    await p.waitForFunction(() => [...document.querySelectorAll('video')].every((v) => v.readyState >= 2))
+    assert.equal(await p.isVisible('#discardClip'), false)
+    await p.click('#confirmRun')
+    await p.waitForFunction(() => document.querySelector('#runState').textContent === '联合采集中')
+    assert.equal((await post('/confirm', 1)).status(), 409)
+    await p.click('#stopRun')
+    await p.waitForSelector('#startRun')
+    await p.waitForSelector('#keepClip')
+    await p.waitForFunction(() =>
+      [...document.querySelectorAll('video')].every((v) => v.readyState >= 2 && v.controls),
+    )
+    await p.click('#playPair')
+    await p.waitForFunction(() => [...document.querySelectorAll('video')].every((v) => v.currentTime > 0.2))
+    await p.click('#playPair')
+    await p.click('#rewindPair')
+    const name = await p.inputValue('#clipPicker')
+    const dir = root + '/' + name
+    const original = fs.readFileSync(dir + '/top.mp4')
+    const source = await p.locator('#topVideo').getAttribute('src')
+    const part = await p.request.get(new URL(source, url).href, { headers: { Range: 'bytes=10-127' } })
+    assert.equal(part.status(), 206)
+    assert.deepEqual(await part.body(), original.subarray(10, 128))
+    await p.click('#keepClip')
+    assert.ok(fs.existsSync(dir + '/wrist.mp4'))
+    await p.click('#reviewToggle')
+    await p.click('#discardClip')
+    await p.click('#cancelDiscard')
+    assert.ok(fs.existsSync(dir + '/时间戳.csv'))
+    await p.click('#discardClip')
+    await p.click('#doDiscard')
+    await p.waitForSelector('#restoreClip')
+    assert.ok(!fs.existsSync(dir))
+    assert.ok(fs.existsSync(root + '/.discarded/' + name + '/时间戳.csv'))
+    await p.click('#restoreClip')
+    await p.waitForSelector('#keepClip')
+    assert.deepEqual(fs.readFileSync(dir + '/top.mp4'), original)
+    await p.click('#closeReview')
+    const out = await p.locator('#termLog').textContent()
+    console.log(out)
+    assert.match(out, /测试回调收到 SIGINT/)
+    assert.equal(await p.innerText('#runState'), '命令已结束')
+    await p.click('#startRun')
+    await p.waitForSelector('#confirmRun', { timeout: 24000 })
+    await p.click('#stopRun')
+    await p.waitForSelector('#startRun')
+    assert.doesNotMatch(await p.locator('#termLog').textContent(), /测试回调/)
+    assert.deepEqual(errors, [])
+    console.log('PASS')
+  } finally {
+    await browser?.close()
+    server.kill()
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})().catch((e) => {
+  console.error(e)
+  process.exitCode = 1
+})

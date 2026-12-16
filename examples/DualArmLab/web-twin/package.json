@@ -5,6 +5,7 @@
   "main": "index.js",
   "scripts": {
     "test": "node test.cjs",
+    "test:capture": "python -B -m unittest discover -s bridge && node bridge/test.cjs",
     "test:live": "node test-live.cjs",
     "build": "python3 build.py"
   },
