@@ -142,6 +142,7 @@ def run_automatic(
     actions: list[dict[str, float]] | None = None,
     policy: PolicyRequests | None = None,
     seconds: int | None = None,
+    verify_goals: bool = False,
 ) -> None:
     """只允许一个动作来源。真机按 60 Hz 上限读反馈，每两轮更新一次 30 Hz 请求。"""
     bus = follower.bus
@@ -212,5 +213,18 @@ def run_automatic(
                 if deadline is not None and time.monotonic() >= deadline:
                     break
                 arm.send_action(request, obs, now, trace)
+                if verify_goals:
+                    # Sync Write 没有应答。仅诊断点动逐帧回读，回读失败立即退出保持上下文。
+                    trace["goal_verified"] = False
+                    confirmed = guard._read(bus, "Goal_Position")
+                    trace["goal_readback_raw"] = confirmed
+                    trace["t_goal_readback_ns"] = time.perf_counter_ns()
+                    for name, expected in arm.previous.items():
+                        if confirmed[name] != expected:
+                            raise RuntimeError(
+                                f"{joint_label(name)} 目标寄存器回读不一致，"
+                                f"下发 {expected}，回读 {confirmed[name]}，停止点动"
+                            )
+                    trace["goal_verified"] = True
             # 延迟时绝不补发一串过期动作。
             time.sleep(max(0.0, 1 / guard.MAX_FPS - (time.monotonic() - now)))

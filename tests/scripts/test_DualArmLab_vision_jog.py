@@ -1,6 +1,7 @@
 """Offline checks for the bounded J1 test. No physical port or camera is opened."""
 
 import json
+from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock
@@ -44,7 +45,8 @@ def test_scene_and_drift():
 
 
 @pytest.mark.parametrize("key", ["J1+", "J1-"])
-def test_jog_on_simulated_bus(key: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+@pytest.mark.parametrize("fault", [None, "mismatch", "read_error"])
+def test_jog_on_simulated_bus(key: str, fault: str | None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     pytest.importorskip("rustypot")
     pytest.importorskip("placo")
     from lerobot.motors import MotorCalibration
@@ -61,7 +63,17 @@ def test_jog_on_simulated_bus(key: str, tmp_path: Path, monkeypatch: pytest.Monk
     raw = dict.fromkeys(bus.motors, 2000)
     regs["Present_Position"] = raw.copy()
     bus.read_calibration = Mock(return_value=bus.calibration.copy())
-    bus.sync_read = Mock(side_effect=lambda k, **kw: regs[k].copy())
+
+    def read(k, **kw):
+        result = regs[k].copy()
+        if k == "Goal_Position" and result[jog.PAN] != raw[jog.PAN]:
+            if fault == "mismatch":
+                result["wrist_roll"] += 1
+            elif fault == "read_error":
+                raise ConnectionError("test read failure")
+        return result
+
+    bus.sync_read = Mock(side_effect=read)
     bus.enable_torque = Mock(side_effect=lambda: regs["Torque_Enable"].update(dict.fromkeys(raw, 1)))
     bus.disable_torque = Mock(side_effect=lambda **kw: regs["Torque_Enable"].update(dict.fromkeys(raw, 0)))
 
@@ -79,9 +91,23 @@ def test_jog_on_simulated_bus(key: str, tmp_path: Path, monkeypatch: pytest.Monk
     assert actions[0] == actions[-1]
     assert all(0 <= jog.SIGNS[key] * a[jog.PAN] <= 1 for a in actions)
     assert all(a[n] == actions[0][n] for a in actions for n in raw if n != jog.PAN)
-    with jog.JogLog(tmp_path / "logs").session() as log:
-        executor.run_automatic(follower, log, actions=actions)
+    expected = nullcontext()
+    if fault == "mismatch":
+        expected = pytest.raises(RuntimeError, match="J5 目标寄存器回读不一致")
+    elif fault == "read_error":
+        expected = pytest.raises(ConnectionError, match="test read failure")
+    with expected, jog.JogLog(tmp_path / "logs").session() as log:
+        executor.run_automatic(follower, log, actions=actions, verify_goals=True)
     assert not any(regs["Torque_Enable"].values())
+    records = [json.loads(line) for line in next((tmp_path / "logs").glob("*.jsonl")).read_text().splitlines()]
+    frames = [r for r in records if r["event"] == "frame"]
+    if fault:
+        assert records[-1]["reason"] != "正常退出"
+        assert frames[-1]["write_ok"] and not frames[-1]["goal_verified"]
+        assert log.verified == len(frames) - 1
+        return
+    assert log.verified == len(frames) == 2 * len(actions)
+    assert all(r["goal_readback_raw"] == r["command_raw"] for r in frames)
     assert regs["Present_Position"] == raw
     assert max(np.abs(log.angles)) == pytest.approx(11 * 360 / 4095)
     lines = next((tmp_path / "logs").glob("*.jsonl")).read_text().splitlines()

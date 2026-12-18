@@ -112,10 +112,13 @@ class JogLog(MotionLog):
     def __init__(self, directory: Path):
         super().__init__("replay", directory=directory)
         self.angles: list[float] = []
+        self.verified = 0
 
     def frame(self, start: float, data: dict) -> None:
         if data.get("write_ok") and "state" in data:
             self.angles.append(data["state"][0])
+        if data.get("goal_verified"):
+            self.verified += 1
         super().frame(start, data)
 
 
@@ -180,20 +183,30 @@ def run(args: argparse.Namespace) -> None:
             )
             from . import teleop_guard as guard
 
-            executor.run_automatic(follower, log, actions=actions)
+            executor.run_automatic(follower, log, actions=actions, verify_goals=True)
             torque = guard.torque_state(bus)
             status = guard.read_status(bus, "从臂")
             log.event("post_motion", torque=torque, status=status)
             if any(torque.values()):
                 raise RuntimeError("退出后仍有力矩，请保持距离并立即检查供电")
-        if not log.angles:
-            raise ValueError("缺少实际运动反馈，请检查日志")
-        changes = np.subtract(log.angles, actions[0][PAN])
-        print(
-            f"上力期间 J1 实测变化范围 {changes.min():+.2f}° 至 {changes.max():+.2f}°，末帧 {changes[-1]:+.2f}°"
-        )
-        if max(changes * SIGNS[key]) < 0.4 or abs(changes[-1]) > 0.4 or max(abs(changes)) > 1.5:
-            raise ValueError("反馈与小幅往返预期不符，暂停下一步并复查日志。")
+            print(f"六轴目标寄存器回读一致 {log.verified}/{len(log.angles)} 帧，位置反馈独立判定。")
+            if log.verified != len(log.angles):
+                raise RuntimeError("目标回读记录不完整，暂停联调")
+            if not log.angles:
+                raise ValueError("缺少实际运动反馈，请检查日志")
+            changes = np.subtract(log.angles, actions[0][PAN])
+            print(
+                f"上力期间 J1 实测变化范围 {changes.min():+.2f}° 至 {changes.max():+.2f}°，末帧 {changes[-1]:+.2f}°"
+            )
+            log.event(
+                "jog_feedback",
+                verified_frames=log.verified,
+                min_deg=float(changes.min()),
+                max_deg=float(changes.max()),
+                final_deg=float(changes[-1]),
+            )
+            if max(changes * SIGNS[key]) < 0.4 or abs(changes[-1]) > 0.4 or max(abs(changes)) > 1.5:
+                raise ValueError("反馈与小幅往返预期不符，暂停下一步并复查日志。")
 
 
 def main() -> None:
