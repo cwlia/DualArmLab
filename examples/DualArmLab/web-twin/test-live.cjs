@@ -6,7 +6,7 @@
    点“开始采集”，操作后点“停止采集”，再点“导出 CSV”。刷新前请导出，采集中不能换模式。
 3. 实机同步：已有 DualArmLab 遥操程序输出日志时，点“实机同步”查看两臂实测值。
    等待表示还没有新数据；超时会保留最后姿态。页面只读，退出同步不会停止真实机械臂。
-4. 历史回放：点“历史回放”查看内置示例，或“导入 CSV”载入本页导出的文件。
+4. 历史回放：点“历史回放”查看内置示例，或“导入记录”载入 CSV 和遥操 JSONL。
    点“播放”或拖动时间条，可调倍速。导入双臂 robot.csv 前先选择度数或旧版归一化。
 5. 黑色为主臂，白色为从臂。J1–J5 显示度数，J6 为开度百分比，0% 表示闭合。
    左上角可切换自由、全局、从臂腕部和俯视视角。“复位视角”只改变镜头。
@@ -22,7 +22,7 @@ const {chromium} = require('playwright')
 
 async function test(){
   const dir = fs.mkdtempSync(path.join(os.tmpdir(),'so101-live-'))
-  const server = spawn('python3',['live.py','--port','0','--logs',dir],{stdio:['ignore','pipe','inherit']})
+  const server = spawn('python3',['live.py','--port','0','--logs',dir],{stdio:['ignore','pipe','inherit'],env:{...process.env,HF_LEROBOT_CALIBRATION:dir}})
   let browser, timer
   try {
     const url = (await once(server.stdout,'data'))[0].toString().trim()

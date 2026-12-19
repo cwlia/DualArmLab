@@ -28,7 +28,10 @@ import live  # noqa: E402
 
 
 class Bridge(live.Viewer):
+    """Serve capture controls alongside the read-only viewer."""
+
     def allowed(self) -> bool:
+        """Check local origin and fetch metadata."""
         host = f"127.0.0.1:{self.server.server_port}"
         origin = f"http://{host}"
         return (
@@ -38,6 +41,7 @@ class Bridge(live.Viewer):
         )
 
     def reply(self, data: dict | bytes, mime: str = "application/json", status: int = 200) -> None:
+        """Send a non-cacheable local response."""
         if isinstance(data, dict):
             data = json.dumps(data, ensure_ascii=False).encode()
         self.send_response(status)
@@ -52,6 +56,7 @@ class Bridge(live.Viewer):
             self.wfile.write(data)
 
     def summary(self) -> dict:
+        """Read terminal state and recording details under the same lock."""
         term = self.server.terminal
         with term.lock:
             data = term.state()
@@ -59,6 +64,7 @@ class Bridge(live.Viewer):
             return data
 
     def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
+        """Serve the viewer, live stream, capture status or recordings."""
         if not self.allowed():
             return self.send_error(403)
         if self.path == "/feedback":
@@ -88,6 +94,7 @@ class Bridge(live.Viewer):
         self.send_error(404)
 
     def do_POST(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
+        """Dispatch a capture command after authenticating the page and run."""
         if not self.allowed() or self.headers.get("X-Bridge") != self.server.key:
             return self.send_error(403)
         if self.path not in ("/start", "/stop", "/confirm", "/discard", "/restore"):
@@ -112,19 +119,21 @@ class Bridge(live.Viewer):
             self.reply({"error": str(exc)}, status=409)
 
     def log_message(self, *args: object) -> None:
+        """Keep request paths out of the console."""
         pass
 
 
 def make_server(
     port: int, terminal: Terminal, video_root: Path = Path.home() / "dualarmlab-videos"
 ) -> ThreadingHTTPServer:
+    """Build the local page with the current calibration and capture panel."""
     server = ThreadingHTTPServer(("127.0.0.1", port), Bridge)
     server.logs = live.LOGS
     server.recordings = Recordings(video_root)
     server.key = secrets.token_hex(24)
     server.terminal = terminal
     server.seen = time.monotonic()
-    page = live.PAGE.read_text().replace("<html ", "<html data-live ", 1)
+    page = live.page_html()
     panel = (HERE / "panel.html").read_text().replace("__KEY__", server.key)
     panel = panel.replace("<!-- REVIEW -->", (HERE / "review.html").read_text())
     panel = panel.replace("// REVIEW_JS", (HERE / "review.js").read_text())
@@ -138,6 +147,7 @@ def make_server(
 
 
 def open_browser(port: int) -> None:
+    """Open the capture page in a desktop browser."""
     url = f"http://127.0.0.1:{port}/#live"
     print(url, flush=True)
     if browser := shutil.which("firefox"):
@@ -164,6 +174,7 @@ def install_launcher() -> None:
 
 
 def main() -> None:
+    """Run a single local capture server or install the launcher."""
     parser = argparse.ArgumentParser(description="启动本机 MuJoCo 联合采集界面")
     parser.add_argument("--install", action="store_true", help="仅生成当前用户的桌面应用菜单入口")
     if parser.parse_args().install:

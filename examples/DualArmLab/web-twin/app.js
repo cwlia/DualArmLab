@@ -6,12 +6,13 @@
    点“开始采集”，操作后点“停止采集”，再点“导出 CSV”。刷新前请导出，采集中不能换模式。
 3. 实机同步：已有 DualArmLab 遥操程序输出日志时，点“实机同步”查看两臂实测值。
    等待表示还没有新数据；超时会保留最后姿态。页面只读，退出同步不会停止真实机械臂。
-4. 历史回放：点“历史回放”查看内置示例，或“导入 CSV”载入本页导出的文件。
+4. 历史回放：点“历史回放”查看内置示例，或“导入记录”载入 CSV 和遥操 JSONL。
    点“播放”或拖动时间条，可调倍速。导入双臂 robot.csv 前先选择度数或旧版归一化。
 5. 黑色为主臂，白色为从臂。J1–J5 显示度数，J6 为开度百分比，0% 表示闭合。
    左上角可切换自由、全局、从臂腕部和俯视视角。“复位视角”只改变镜头。
 */
 
+import {localRanges, parseRecording, radians, rad} from './feedback.mjs'
 import load from '@mujoco/mujoco'
 async function unpack(x){return new Response(new Blob([Uint8Array.from(atob(x),c=>c.charCodeAt(0))]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer()}
 const mj=await load({wasmBinary:new Uint8Array(await unpack(DB.wasm))})
@@ -78,26 +79,55 @@ $('view').onchange=view
 $('reset').onclick=()=>{$('view').selectedIndex=0;view()}
 new ResizeObserver(()=>{camera.aspect=box.clientWidth/box.clientHeight;camera.updateProjectionMatrix();r.setSize(box.clientWidth,box.clientHeight,false);draw()}).observe(box)
 orbit.addEventListener('change',draw)
-const rad=Math.PI/180,names=['底座','肩部','肘部','腕俯仰','腕旋转','扳机 / 夹爪']
+const names=['底座','肩部','肘部','腕俯仰','腕旋转','扳机 / 夹爪']
 let manual=true,playing=false,index=0,elapsed=0,recording=false,rows=[],last=performance.now(),acc=0,steps=0
-const limits=DB.limits
+const model=DB.limits
+const local=localRanges(model, JSON.parse(document.documentElement.dataset.spans || 'null'))
+let limits=local || model
+let unsent=new Set(), skipped=0
+$('profile').options[1].disabled=!local
+$('profile').disabled=!local
+$('profile').value=local?'local':'model'
+function applyRanges(){
+ // All 12 joints are one-DOF hinges in the same order as DB.limits.
+ m.jnt_range.set(limits.flat())
+}
+applyRanges()
+function clamp(q,i){
+ return Math.max(limits[i][0],Math.min(limits[i][1],q))
+}
+function outside(q,i){
+ return Math.abs(q-clamp(q,i))>1e-7
+}
+function warnPose(pose,notice=''){
+ const axes=[]
+ pose.forEach((v,i)=>{
+  const out=outside(v,i)
+  sliders[i%6][i<6?1:2].classList.toggle('outside',out)
+  if(out)axes.push((i<6?'主臂':'从臂')+' J'+(i%6+1))
+ })
+ $('error').textContent=[axes.length?'超出当前仿真范围，按原值显示：'+axes.join('、'):'',notice].filter(Boolean).join(' · ')
+}
+function refreshManual(){
+ const changed=Array.from(d.qpos).some(outside)
+ setPose(Array.from(d.qpos,clamp))
+ if($('link').checked)syncFollower()
+ warnPose(d.qpos, changed?'已将手动仿真姿态限制在当前范围内，原记录不变。':'')
+ update()
+}
+$('profile').onchange=()=>{
+ if(!manual||recording)return
+ limits=$('profile').value==='local' && local ? local : model
+ applyRanges()
+ refreshManual()
+}
 // LeRobot DEGREES and RANGE_0_100, using the synthetic encoder in demo.py.
 function tick(value,i,min=i%6===5?0:1,max=4095){
  if(i%6===5)return Math.max(0,Math.min(1,(value-min)/(max-min)))*100
  return (value-(min+max)/2)*360/4095
 }
-function openingAngle(percent,i){
- const [closed,open]=limits[i]
- return closed+(open-closed)*percent/100
-}
-function toRadians(value,i,legacy=false){
- const [lo,hi]=limits[i]
- if(i%6===5){
-  if(value<0||value>100)throw Error('开度超出范围')
-  return openingAngle(value,i)
- }
- if(legacy)return value*(value<0?-lo:hi)/100
- return value*rad
+function toRadians(value,i){
+ return radians(value,i,model)
 }
 function display(value,i){
  if(i%6!==5)return value/rad
@@ -105,30 +135,42 @@ function display(value,i){
  return 100*(value-closed)/(open-closed)
 }
 function follow(i){
- d.ctrl[i+6]=i===5 ? toRadians(display(d.ctrl[i],i),i+6) : d.ctrl[i]
+ d.ctrl[i+6]=i===5 ? toRadians(Math.min(100,Math.max(0,display(d.ctrl[i],i))),i+6) : clamp(d.ctrl[i],i+6)
 }
 let frames=DB.frames.map(([t,...a])=>[t,...a.map((v,i)=>toRadians(tick(v,i),i))])
 const sliders=names.map((n,i)=>{
  let lab=document.createElement('label'),s=document.createElement('input')
- lab.innerHTML='J'+(i+1)+'　'+n+'<output></output><output></output>'
- s.type='range';s.step='.1'
+ lab.innerHTML='<div>J'+(i+1)+'　'+n+'<small></small></div><output></output><output></output>'
+ s.type='range';s.step='any';s.setAttribute('aria-label','J'+(i+1)+' '+n)
  $('axes').append(lab,s)
  s.oninput=()=>{
   const j=i+6*$('arm').selectedIndex
-  d.ctrl[j]=toRadians(+s.value,j)
+  d.ctrl[j]=clamp(toRadians(+s.value,j),j)
+  $('error').textContent=''
   if($('link').checked)follow(i)
   update()
  }
- return [s,...lab.querySelectorAll('output')]
+ return [s,...lab.querySelectorAll('output'),lab.querySelector('small')]
 })
 function update(){
  const offset=$('arm').selectedIndex*6
- sliders.forEach(([s,l,f],i)=>{
+ $('profileNote').textContent=local?(offset?'从臂范围':'主臂范围'):'未载入标定'
+ sliders.forEach(([s,l,f,range],i)=>{
   const j=i+offset
-  s.min=(i===5?0:limits[j][0])/rad;s.max=i===5?100:limits[j][1]/rad;s.disabled=!manual
-  s.value=display(manual?d.ctrl[j]:d.qpos[j],j)
-  l.value=display(d.qpos[i],i).toFixed(1);f.value=display(d.qpos[i+6],i+6).toFixed(1)
+  const lo=display(limits[j][0],j),hi=display(limits[j][1],j)
+  const shown=display(manual?d.ctrl[j]:d.qpos[j],j)
+  s.min=manual?lo:Math.min(lo,shown)
+  s.max=manual?hi:Math.max(hi,shown)
+  s.disabled=!manual
+  s.value=shown
+  range.textContent=i===5?'0 – 100%':lo.toFixed(2)+' ～ '+hi.toFixed(2)+'°'
+  const precision=manual?1:2
+  l.value=display(d.qpos[i],i).toFixed(precision);f.value=display(d.qpos[i+6],i+6).toFixed(precision)
  })
+ if(manual&&$('link').checked){
+  const clipped=Array.from(d.ctrl.slice(0,5)).flatMap((q,i)=>outside(q,i+6)?['J'+(i+1)]:[])
+  $('msg').textContent=clipped.length?'从臂 '+clipped.join('、')+' 已到自身仿真限位，主臂目标保留。':'仿真记录 20 Hz · 滑块仅控制模型，不连接实机。'
+ }
  $('time').max=frames.length-1;$('time').value=index
  $('clock').textContent=frames[index][0].toFixed(2)+' / '+frames.at(-1)[0].toFixed(2)+' s'
  $('play').textContent=playing?'Ⅱ 暂停':'▶ 播放'
@@ -161,31 +203,39 @@ function mode(next){
  $('error').textContent=''
  $('status').style.color=''
  r.domElement.style.visibility='visible'
- document.querySelector('h2').textContent=live?'实机关节反馈':'关节控制'
+ document.querySelector('aside h2').textContent=live?'实机关节反馈':'关节控制'
  $('record').disabled=$('link').disabled=!manual
+ $('profile').disabled=!local||!manual
+ for(const [,l,f] of sliders){l.classList.remove('outside');f.classList.remove('outside')}
  $('arm').disabled=!manual||$('link').checked
  if(live){
   liveSession=liveView(leavingReplay)
   return
  }
  $('status').textContent=manual?'● 手动仿真 · 本地':'● 历史回放 · 本地'
- $('msg').textContent=manual?'拖动滑块控制关节。仿真采集频率为 20 Hz，不连接真实机械臂。':'回放使用记录中的双臂反馈。切换至手动仿真可从当前姿态继续。'
+ $('msg').textContent=manual?'拖动滑块控制关节。仿真采集频率为 20 Hz，不连接真实机械臂。':'按双臂反馈回放，切回手动时限制到仿真范围。'+(skipped?' 已跳过 '+skipped+' 帧不完整反馈。':'')
  if(manual){
   if(saved){
    setPose(saved.pose)
    d.ctrl.set(saved.targets)
    d.qvel.set(saved.velocity)
-  }else if(leavingReplay)d.ctrl.set(d.qpos)
-  if((leavingReplay||saved?.fromReplay)&&$('link').checked)syncFollower()
-  update()
+  }
+  if(leavingReplay||saved?.fromReplay)refreshManual()
+  else update()
  }else seek(index)
 }
-function seek(i){index=i;elapsed=frames[i][0];setPose(frames[i].slice(1))}
+function seek(i,resetTime=true){
+ index=i
+ if(resetTime)elapsed=frames[i][0]
+ setPose(frames[i].slice(1))
+ warnPose(d.qpos,unsent.has(i)?'写入未确认，仅显示反馈':'')
+}
 $('manual').onclick=()=>mode('manual');$('history').onclick=()=>mode('history')
 $('live').onclick=()=>mode('live')
 $('link').onchange=()=>{
  const linked=$('link').checked
  $('arm').disabled=linked
+ if(!linked)$('msg').textContent='选择主臂或从臂，分别设置目标角度。'
  if(linked){
   $('arm').selectedIndex=0
   syncFollower()
@@ -193,14 +243,21 @@ $('link').onchange=()=>{
  update()
 }
 $('arm').onchange=update
-$('home').onclick=()=>{mode('manual');setPose([0,-62,45,48,0,0,0,-62,45,48,0,0].map((v,i)=>toRadians(v,i)))}
+function preset(values){
+ if(liveSession||recording)return
+ mode('manual')
+ setPose([...values,...values].map((v,i)=>clamp(toRadians(v,i),i)))
+}
+$('home').onclick=()=>preset([0,-62,45,48,0,0])
+$('zero').onclick=()=>preset([0,0,0,0,0,50])
 $('play').onclick=()=>{if(manual)mode('history');if(index===frames.length-1)seek(0);playing=!playing;update()}
 $('time').oninput=e=>{const i=+e.target.value;mode('history');seek(i)}
 $('record').onclick=()=>{
  if(!recording&&rows.length&&!confirm('开始新采集将清空上次记录，是否继续？'))return
  recording=!recording
+ $('profile').disabled=recording||!local
  if(recording){rows=[];steps=0;acc=0;sample()}
- for(const id of ['live','history','play','time','import','home','manual'])$(id).disabled=recording
+ for(const id of ['live','history','play','time','import','home','zero','manual'])$(id).disabled=recording
  $('record').textContent=recording?'■　停止采集':'●　开始采集'
  $('record').classList.toggle('on',recording);update()
 }
@@ -218,20 +275,13 @@ $('import').onclick=()=>$('file').click()
 $('file').onchange=async e=>{
  const f=e.target.files[0];if(!f)return
  try{
- const [h,...lines]=(await f.text()).trim().split(/\r?\n/),fields=h.replaceAll('"','').split(',')
- const hist=fields.includes('state_ns'),keys=['shoulder_pan','shoulder_lift','elbow_flex','wrist_flex','wrist_roll','gripper']
- const ids=(hist?['state_ns',...['leader_','state_'].flatMap(p=>keys.map(k=>p+k))]:['sim_s',...cols]).map(k=>fields.indexOf(k))
- let start,prev=-1
- const arr=lines.map(line=>{
-  const a=line.split(','),vals=ids.map(i=>a[i]?.trim()?Number(a[i]):NaN)
-  start??=vals[0];const t=(vals[0]-start)/(hist?1e9:1)
-  const pose=vals.slice(1).map((v,i)=>hist?toRadians(v,i,$('units').value==='legacy'):v)
-  if(!Number.isFinite(t)||t<=prev||pose.some((v,i)=>!Number.isFinite(v)||v<limits[i][0]-.05||v>limits[i][1]+.05))throw Error()
-  prev=t;return [t,...pose]
- })
- if(!arr.length)throw Error()
- frames=arr;index=0;$('title').textContent=f.name;$('error').textContent='';mode('history')
- }catch{$('error').textContent='请使用本页导出的 CSV 或双臂会话 robot.csv。'}
+  const text=await f.text()
+  if(recording||liveSession)return
+  const data=parseRecording(text,/\.jsonl$/i.test(f.name),model,$('units').value==='legacy')
+  frames=data.frames;unsent=data.unsent;skipped=data.skipped
+  index=0;$('title').textContent=f.name;$('title').title=f.name
+  mode('history')
+ }catch(err){$('error').textContent='导入失败，'+err.message}
  e.target.value=''
 }
 function loop(now){
@@ -246,7 +296,8 @@ function loop(now){
   let i=index
   while(i<frames.length-1&&frames[i+1][0]<=elapsed)i++
   if(i===frames.length-1)playing=false
-  if(i!==index){index=i;setPose(frames[i].slice(1))}
+  if(i!==index)seek(i,false)
+  else if(!playing)update()
  }
  requestAnimationFrame(loop)
 }
@@ -287,21 +338,15 @@ function liveView(fromReplay){
    pending=null
    if(Date.now()-time*1000>500)pause('stale')
    else{
+    let pose
+    try{pose=joints.map((v,i)=>radians(v,i,model,false,true))}catch{return pause('invalid')}
     last=time*1000
-    const outside=[]
-    const pose=joints.map((v,i)=>{
-     const grip=i%6===5
-     const q=grip?openingAngle(v,i):v*rad
-     if(grip?v<0||v>100:q<limits[i][0]||q>limits[i][1])
-      outside.push((i<6?'主臂':'从臂')+' J'+(i%6+1))
-     return q
-    })
     // Kinematic display only. No servo simulation, integration or target writes.
     d.qpos.set(pose)
     mj.mj_forward(m,d)
     draw()
     sliders.forEach(([,l,f],i)=>{l.value=joints[i].toFixed(2);f.value=joints[i+6].toFixed(2)})
-    $('error').textContent=outside.length?'超出模型范围，按实测值显示：'+outside.join('、'):''
+    warnPose(pose)
     $('status').textContent='● 实机反馈 · 只读'
     $('status').style.color=''
     $('waiting').hidden=true
