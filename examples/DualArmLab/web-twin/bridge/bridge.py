@@ -140,15 +140,14 @@ def make_server(
     if "</aside>" not in page or "id=live" not in page:
         server.server_close()
         raise RuntimeError("找不到 DualArmLab 的实机同步面板。")
-    page = page.replace("<h2>关节控制</h2>", "<h2>实机关节反馈</h2>", 1)
-    page = page.replace("<h2 id=guideTitle>界面使用说明</h2>", "<strong id=guideTitle>界面使用说明</strong>")
+    page = page.replace("id=live>实机同步", "id=live>实机采集", 1)
     server.page = page.replace("</aside>", panel + "</aside>", 1).encode()
     return server
 
 
 def open_browser(port: int) -> None:
     """Open the capture page in a desktop browser."""
-    url = f"http://127.0.0.1:{port}/#live"
+    url = f"http://127.0.0.1:{port}/"
     print(url, flush=True)
     if browser := shutil.which("firefox"):
         subprocess.Popen([browser, url])

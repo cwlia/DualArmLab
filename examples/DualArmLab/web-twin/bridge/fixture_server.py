@@ -8,6 +8,7 @@ from bridge import LAB, PROMPT, PYTHON, Terminal, make_server
 
 
 def simulated() -> None:
+    """Wait for the interrupt that normally stops teleoperation."""
     print("测试回调，开始跟随。")
     try:
         time.sleep(90)
@@ -16,6 +17,7 @@ def simulated() -> None:
 
 
 def fixture(root: Path) -> None:
+    """Record synthetic frames and request confirmation in the test terminal."""
     import numpy as np
 
     sys.path.insert(0, str(LAB / "scripts/DualArmLab"))
@@ -50,5 +52,5 @@ if __name__ == "__main__":
         )
         with make_server(0, terminal, root) as server:
             server.logs = root / "logs"
-            print(f"http://127.0.0.1:{server.server_port}/#live", flush=True)
+            print(f"http://127.0.0.1:{server.server_port}/", flush=True)
             server.serve_forever()

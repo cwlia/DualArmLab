@@ -3,7 +3,7 @@
 1. 在 web-twin 目录运行 python3 live.py，浏览器打开 http://127.0.0.1:8765/。
    只用手动仿真和历史回放时，可直接双击 DualArmLab.html。
 2. 手动仿真：拖动 J1–J6 滑块。取消“从臂跟随主臂”可单独选臂；“初始姿态”复位双臂。
-   点“开始采集”，操作后点“停止采集”，再点“导出 CSV”。刷新前请导出，采集中不能换模式。
+   点“开始仿真记录”，操作后点“停止仿真记录”，再点“导出 CSV”。刷新前请导出，采集中不能换模式。
 3. 实机同步：已有 DualArmLab 遥操程序输出日志时，点“实机同步”查看两臂实测值。
    等待表示还没有新数据；超时会保留最后姿态。页面只读，退出同步不会停止真实机械臂。
 4. 历史回放：点“历史回放”查看内置示例，或“导入记录”载入 CSV 和遥操 JSONL。
@@ -253,12 +253,12 @@ $('zero').onclick=()=>preset([0,0,0,0,0,50])
 $('play').onclick=()=>{if(manual)mode('history');if(index===frames.length-1)seek(0);playing=!playing;update()}
 $('time').oninput=e=>{const i=+e.target.value;mode('history');seek(i)}
 $('record').onclick=()=>{
- if(!recording&&rows.length&&!confirm('开始新采集将清空上次记录，是否继续？'))return
+ if(!recording&&rows.length&&!confirm('开始新仿真记录将清空上次记录，是否继续？'))return
  recording=!recording
  $('profile').disabled=recording||!local
  if(recording){rows=[];steps=0;acc=0;sample()}
  for(const id of ['live','history','play','time','import','home','zero','manual'])$(id).disabled=recording
- $('record').textContent=recording?'■　停止采集':'●　开始采集'
+ $('record').textContent=recording?'■　停止仿真记录':'●　开始仿真记录'
  $('record').classList.toggle('on',recording);update()
 }
 function sample(){
@@ -321,7 +321,11 @@ function liveView(fromReplay){
  pause('waiting')
  if(!document.documentElement.hasAttribute('data-live')){
   $('status').textContent=$('waitTitle').textContent='离线打开 · 需要本机服务'
-  $('msg').textContent='请在 web-twin 目录运行 python3 live.py，再打开本机统一页面。离开前请导出需要保留的数据。'
+  $('msg').textContent='只读同步请运行 python3 live.py 并打开本机服务。离开前请导出需要保留的数据。'
+  if(location.protocol==='file:'){
+   $('connect').textContent='如需实机采集，请在发行包中双击「一键安装」，再从桌面启动。'
+   $('connect').removeAttribute('href')
+  }
   $('connect').hidden=false
   return {saved,paint(){},close(){}}
  }

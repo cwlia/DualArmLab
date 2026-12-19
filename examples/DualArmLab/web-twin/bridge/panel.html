@@ -1,26 +1,7 @@
 <style>
-  #record,
-  #export,
-  .tab,
-  #msg,
-  #home,
-  .bottom,
-  #followRow,
-  #axes input {
-    display: none !important;
-  }
-  #axes label,
-  .sync #axes label {
-    padding: 7px 0;
-    margin: 0;
-    border-bottom: 1px solid #e7eeec;
-  }
-  #axes {
-    margin: 10px 0 18px;
-  }
-  aside > div.row:first-child {
-    margin-bottom: 13px;
-  }
+  body:not(.sync) #capturePanel, .sync #msg { display:none }
+  .sync #axes label { padding:5px 0; margin:0 }
+  .sync #axes { margin:8px 0 12px }
   #capturePanel {
     border-top: 1px solid #dbe5e4;
     padding-top: 16px;
@@ -106,7 +87,7 @@
 </section>
 <script>
   ;(() => {
-    if (location.hash !== '#live') history.replaceState(null, '', '#live')
+
     const el = (id) => document.getElementById(id)
     const key = '__KEY__'
     const cmd = 'python scripts/DualArmLab/so101.py video --teleop'
@@ -114,11 +95,18 @@
       active = false,
       pending = false,
       serial = 0
-    document.title = 'DualArmLab · 实机联合采集'
     const guide = el('guide')
-    guide.querySelectorAll('p').forEach((p, i) => {
-      if (i) p.remove()
-    })
+    el('liveGuide').textContent = '实机采集模式显示实测反馈。采集期间不能切换模式，关闭网页不会停止遥操。'
+    let locked = false
+    function lockModes(lock) {
+      if (lock && !el('load') && !document.body.classList.contains('sync')) el('live').click()
+      if (locked === lock || el('record').classList.contains('on')) return
+      locked = lock
+      for (const id of ['manual', 'history']) el(id).disabled = lock
+    }
+    new MutationObserver(() => {
+      if (!document.body.classList.contains('sync') && !windowEl.hidden) closeWindow()
+    }).observe(document.body, {attributes:true, attributeFilter:['class']})
     guide.insertAdjacentHTML(
       'beforeend',
       '<p><b>开始采集</b>　运行原有联合采集命令。出现预览后，在本页确认启动真机遥操。确认前只录视频。</p><p><b>停止采集</b>　向本轮命令发送 Ctrl+C。等程序退出，查看原命令输出，核对卸力及文件保存情况。关闭页面不会停止命令，重新打开桌面入口可找回停止按钮。</p><p>原目录为 ~/dualarmlab-videos/ 和 ~/dualarmlab-logs/teleop/。</p>',
@@ -127,6 +115,7 @@
     function show(s) {
       run = s.run
       active = s.active
+      lockModes(active)
       const out = s.output
       const failed =
         out.includes('双摄录像中断') || out.includes('录像异常') || out.includes('无法确认从臂已卸力')
@@ -190,6 +179,7 @@
     }
     async function request(action) {
       const id = ++serial
+      if (action === 'start') lockModes(true)
       if (action !== 'status') pending = true
       try {
         const res = await fetch('/' + action, {
