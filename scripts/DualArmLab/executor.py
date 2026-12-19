@@ -1,6 +1,6 @@
 # 用途  从臂位置与反馈读取、J6 接触调节、限步、指令下发和诊断记录。
 # 环境  在仓库根目录执行 conda activate dualarmlab
-# 入口  内部模块。teleoperate、replay --execute 和 rollout --execute 共用，不能单独启动。
+# 入口  内部模块。遥操、回放、策略及 J1 点动共用，不能单独启动。
 # 帮助  python scripts/DualArmLab/so101.py preflight --help
 # 示例  python scripts/DualArmLab/so101.py preflight
 # 说明  示例为只读预检。执行模式由入口独占串口，在原位保持和退出卸力之间调用本模块。
@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
 
     from lerobot.motors import SerialMotorsBus
     from lerobot.robots.so_follower import SO101Follower
@@ -135,13 +135,26 @@ class Executor:
         self.first = False
 
 
+def _check_sequence(bus: SerialMotorsBus, sequence: list[dict[str, float]], initial: dict[str, int]) -> None:
+    """包括末帧在内，所有目标先经过从臂校准范围及 J5 跨界检查。"""
+    if not sequence:
+        raise ValueError("不能回放空示教")
+    last = initial
+    for i, action in enumerate(sequence):
+        try:
+            last = guard.convert_action(bus, action, last, startup=i == 0)
+        except ValueError as exc:
+            raise ValueError(f"第 {i} 帧预检失败，{exc}") from exc
+
+
 def run_automatic(
     follower: SO101Follower,
     log: MotionLog,
     *,
-    actions: list[dict[str, float]] | None = None,
+    actions: list[dict[str, float]] | Callable[[dict[str, int]], list[dict[str, float]]] | None = None,
     policy: PolicyRequests | None = None,
     seconds: int | None = None,
+    verify_goals: bool = False,
 ) -> None:
     """只允许一个动作来源。真机按 60 Hz 上限读反馈，每两轮更新一次 30 Hz 请求。"""
     bus = follower.bus
@@ -153,17 +166,10 @@ def run_automatic(
     guard._check_calibration(bus, "从臂")
     steps = guard._step_counts(bus, caps)
     initial = guard._positions(bus, follower=True, torque=0)
-    sequence = actions or []
+    # 相对点动由最新原位生成，普通回放仍读取固定的绝对目标。
+    sequence = actions(initial.copy()) if callable(actions) else actions or []
     if actions is not None:
-        if not sequence:
-            raise ValueError("不能回放空示教")
-        # 包括末帧在内，所有目标先经过从臂校准范围及 J5 跨界检查。
-        last = initial
-        for i, action in enumerate(sequence):
-            try:
-                last = guard.convert_action(bus, action, last, startup=i == 0)
-            except ValueError as exc:
-                raise ValueError(f"第 {i} 帧预检失败，{exc}") from exc
+        _check_sequence(bus, sequence, initial)
         count = len(sequence)
     elif type(seconds) is int and seconds > 0:
         count = seconds * FPS
@@ -189,6 +195,15 @@ def run_automatic(
     source: Literal["rollout", "replay"] = "rollout" if policy is not None else "replay"
     ticks_per_action = guard.MAX_FPS // FPS
     log.event("alignment", fps_cap=guard.MAX_FPS, action_fps=FPS, step_raw=steps, planned_steps=count)
+    if callable(actions):
+        # 日志和预检耗时不定。首次写入本身可能上力，最后一次读数同时作为保持和点动起点。
+        start = time.monotonic()
+        current = guard._positions(bus, follower=True, torque=0)
+        if current != initial:
+            sequence = actions(current.copy())
+            _check_sequence(bus, sequence, current)
+            count = len(sequence)
+        guard._fresh(start)
     with guard._holding(bus, current, steps, log=log) as hold:
         arm = Executor(bus, hold, steps, source, log)
         log.event("following", hold_raw=hold)
@@ -212,5 +227,18 @@ def run_automatic(
                 if deadline is not None and time.monotonic() >= deadline:
                     break
                 arm.send_action(request, obs, now, trace)
+                if verify_goals:
+                    # Sync Write 没有应答。仅诊断点动逐帧回读，回读失败立即退出保持上下文。
+                    trace["goal_verified"] = False
+                    confirmed = guard._read(bus, "Goal_Position")
+                    trace["goal_readback_raw"] = confirmed
+                    trace["t_goal_readback_ns"] = time.perf_counter_ns()
+                    for name, expected in arm.previous.items():
+                        if confirmed[name] != expected:
+                            raise RuntimeError(
+                                f"{joint_label(name)} 目标寄存器回读不一致，"
+                                f"下发 {expected}，回读 {confirmed[name]}，停止点动"
+                            )
+                    trace["goal_verified"] = True
             # 延迟时绝不补发一串过期动作。
             time.sleep(max(0.0, 1 / guard.MAX_FPS - (time.monotonic() - now)))
