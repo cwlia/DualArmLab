@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=一键安装 DualArmLab 双臂数字孪生
+Exec=/usr/bin/python3 -c "import runpy,sys,pathlib,urllib.parse,subprocess; a=sys.argv[1] if len(sys.argv)>1 else ''; p=pathlib.Path(urllib.parse.unquote(urllib.parse.urlsplit(a).path) if a.startswith('file:') else a).parent if a else pathlib.Path(subprocess.check_output(['zenity','--file-selection','--directory','--title=请选择解压后的 DualArmLab 文件夹'],text=True).strip()); runpy.run_path(str(p/'安装组件'/'install.py'),run_name='__main__')" %k
+Icon=system-software-install
+Terminal=false

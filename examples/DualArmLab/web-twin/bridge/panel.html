@@ -1,0 +1,245 @@
+<style>
+  body:not(.sync) #capturePanel, .sync #msg { display:none }
+  .sync #axes label { padding:5px 0; margin:0 }
+  .sync #axes { margin:8px 0 12px }
+  #capturePanel {
+    border-top: 1px solid #dbe5e4;
+    padding-top: 16px;
+  }
+  #capturePanel button {
+    width: 100%;
+    font-weight: 600;
+    min-height: 41px;
+    margin-top: 10px;
+  }
+  #capturePanel small {
+    display: block;
+    line-height: 1.55;
+    margin-top: 7px;
+  }
+  #capturePanel details {
+    margin-top: 12px;
+    font-size: 13px;
+  }
+  #capturePanel summary {
+    cursor: pointer;
+    color: #526562;
+  }
+  #capturePanel pre {
+    max-height: 175px;
+    overflow: auto;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    font: 12px/1.6 monospace;
+    background: #f1f5f5;
+    padding: 9px;
+    border-radius: 6px;
+  }
+  #runState {
+    font-weight: 600;
+    color: #08796a;
+  }
+  #startRun {
+    background: #08796a;
+    color: white;
+  }
+  #stopRun {
+    background: #b63e35;
+    color: white;
+  }
+  #confirmRun {
+    background: #954b12;
+    color: white;
+  }
+  #prompt {
+    color: #814810;
+    margin: 10px 0 0;
+    font-size: 13px;
+    line-height: 1.6;
+  }
+  #terminalError {
+    color: #ac352c;
+    overflow-wrap: anywhere;
+    margin-top: 7px;
+  }
+  #capturePanel [hidden] {
+    display: none !important;
+  }
+</style>
+<section id="capturePanel">
+  <div class="row">
+    <h2>实机联合采集</h2>
+    <span id="runState" class="push" role="status">连接中</span>
+  </div>
+  <small id="runNote">双摄先开始录像，确认遥操作后同步记录运动日志。</small>
+  <button id="startRun" disabled>●　开始采集</button>
+  <div id="prompt" hidden>
+    请核对左侧腕摄与右侧主摄，支撑好从臂，清空运动范围，手离开从臂和夹口。确认后，对齐通过将立即上力跟随。
+    <button id="confirmRun">确认开始遥操并记录关节</button>
+  </div>
+  <button id="stopRun" hidden>■　停止采集</button>
+  <!-- REVIEW -->
+  <div id="terminalError" role="alert"></div>
+  <details id="logBox">
+    <summary>查看原命令输出和保存位置</summary>
+    <pre id="termLog"></pre>
+  </details>
+</section>
+<script>
+  ;(() => {
+
+    const el = (id) => document.getElementById(id)
+    const key = '__KEY__'
+    const cmd = 'python scripts/DualArmLab/so101.py video --teleop'
+    let run = 0,
+      active = false,
+      pending = null,
+      startId = null,
+      retryStop = false,
+      serial = 0
+    const guide = el('guide')
+    el('liveGuide').textContent = '实机采集模式显示实测反馈。采集期间不能切换模式，请主动点停止，勿依赖关闭网页停机。'
+    let locked = false
+    function lockModes(lock) {
+      if (lock && !el('load') && !document.body.classList.contains('sync')) el('live').click()
+      if (locked === lock || el('record').classList.contains('on')) return
+      locked = lock
+      for (const id of ['manual', 'history']) el(id).disabled = lock
+    }
+    new MutationObserver(() => {
+      if (!document.body.classList.contains('sync') && !windowEl.hidden) closeWindow()
+    }).observe(document.body, {attributes:true, attributeFilter:['class']})
+    guide.insertAdjacentHTML(
+      'beforeend',
+      '<p><b>开始采集</b>　运行原有联合采集命令。出现预览后，在本页确认启动真机遥操。确认前只录视频。</p><p><b>停止采集</b>　向本轮命令发送 Ctrl+C。等程序退出，查看原命令输出，核对卸力及文件保存情况。连续 5 秒未收到采集页状态轮询会请求停止。退出后仍需核对卸力结果。</p><p>原目录为 ~/dualarmlab-videos/ 和 ~/dualarmlab-logs/teleop/。</p>',
+    )
+    // REVIEW_JS
+    function show(s) {
+      run = s.run
+      active = s.active
+      lockModes(active)
+      const out = s.output
+      const failed =
+        out.includes('双摄录像中断') || out.includes('录像异常') || out.includes('无法确认从臂已卸力')
+      const finished = !active && s.code !== null
+      const problem = failed || (finished && s.code !== 0)
+      const teleop = out.includes('开始跟随。') && !out.includes('已核对从臂的六个关节均已卸力')
+      el('runState').textContent = s.stopping
+        ? '正在收尾'
+        : problem
+          ? '程序异常'
+          : s.waiting
+            ? '双摄录制中'
+            : active
+              ? teleop
+                ? '联合采集中'
+                : s.confirmed
+                  ? '遥操启动中'
+                  : '正在启动'
+              : finished
+                ? '命令已结束'
+                : '待采集'
+      el('runNote').textContent = s.stopping
+        ? '请等待原程序退出，核对卸力及保存结果。'
+        : s.waiting
+          ? '双摄已就绪。确认后才会开始记录关节。'
+          : active
+            ? '请点击停止并核对卸力。连续 5 秒无状态轮询将请求停止。'
+            : finished
+              ? '展开下方输出，核对本轮记录和退出信息。'
+              : '双摄先开始录像，确认遥操作后同步记录运动日志。'
+      el('startRun').hidden = active
+      el('startRun').disabled = false
+      el('stopRun').hidden = !active
+      el('stopRun').disabled = s.stopping
+      el('prompt').hidden = !s.waiting || failed
+      el('terminalError').textContent = problem
+        ? active
+          ? '双摄异常，请立即停止采集并检查原程序输出。'
+          : '请检查原命令输出，退出码 ' + s.code
+        : ''
+      if (problem) {
+        const detail = out.match(/双摄录像中断。([^\r\n]+)/)
+        if (detail) el('terminalError').textContent = detail[1] + (active ? ' 请停止采集。' : '')
+      }
+      reviewState(s)
+      const log = el('termLog'),
+        text = cmd + '\n' + out
+      if (finished && log.dataset.done !== String(run)) {
+        el('logBox').open = true
+        log.dataset.done = String(run)
+      }
+      if (s.confirmed && !teleop && active && log.dataset.align !== String(run)) {
+        el('logBox').open = true
+        log.dataset.align = String(run)
+      }
+      if (log.textContent !== text) {
+        log.textContent = text
+        if (problem) el('logBox').open = true
+        log.scrollTop = log.scrollHeight
+      }
+    }
+    async function request(action) {
+      const id = ++serial
+      const headers = { 'X-Bridge': key, 'X-Run': String(run) }
+      if (action === 'start') {
+        lockModes(true)
+        startId = crypto.randomUUID()
+        headers['X-Start-Id'] = startId
+        el('startRun').disabled = true
+        el('stopRun').hidden = false
+        el('stopRun').disabled = false
+      }
+      if (action === 'stop') {
+        retryStop = true
+        if (startId) headers['X-Start-Id'] = startId
+        el('prompt').hidden = true
+        el('stopRun').disabled = true
+      }
+      if (action !== 'status') pending = action
+      try {
+        const res = await fetch('/' + action, {
+          method: action === 'status' ? 'GET' : 'POST',
+          headers,
+          cache: 'no-store',
+          signal: AbortSignal.timeout(action === 'stop' ? 1000 : 4000),
+        })
+        const s = await res.json()
+        if (id !== serial) return
+        // A conflict is authoritative for this run. Never aim a retry at a later run.
+        if (action === 'stop' && (res.ok || res.status === 409)) retryStop = false
+        if (!res.ok) throw Error(s.error || '原程序未响应')
+        startId = null
+        show(s)
+      } catch (e) {
+        if (id !== serial) return
+        el('stopRun').disabled = false
+        el('terminalError').textContent = retryStop
+          ? '停止未确认，正在重试。请立即核对设备状态。'
+          : '无法确认执行状态，请检查原程序或重新打开桌面入口。' + e.message
+        el('startRun').disabled = true
+        el('prompt').hidden = true
+      } finally {
+        if (id === serial && action !== 'status') pending = null
+      }
+    }
+    for (const action of ['start', 'confirm', 'stop'])
+      el(action + 'Run').onclick = () => {
+        // Stop supersedes an in-flight confirmation or start. Its response
+        // owns the UI until it settles, even if the old request finishes first.
+        if (!pending || (action === 'stop' && pending !== 'stop')) request(action)
+      }
+    addEventListener('beforeunload', (e) => {
+      if (active || pending) {
+        e.preventDefault()
+        e.returnValue = ''
+      }
+    })
+    async function poll() {
+      // Never renew the capture heartbeat while the requested stop is unacknowledged.
+      if (!pending) await request(retryStop ? 'stop' : 'status')
+      setTimeout(poll, active ? 350 : 1000)
+    }
+    poll()
+  })()
+</script>
