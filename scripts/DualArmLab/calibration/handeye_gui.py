@@ -1,3 +1,9 @@
+# 用途  在图形界面预览腕摄和关节读数，手动采集固定板手眼标定数据。
+# 环境  仓库根目录，conda activate dualarmlab。需 Tk、腕摄内参和从臂校准。
+# 入口  由 so101.py wrist-capture 按轮次启动。
+# 帮助  python scripts/DualArmLab/so101.py wrist-capture --help
+# 示例  python scripts/DualArmLab/so101.py wrist-capture --round 1 --session W01
+# 说明  只读卸力的从臂和腕摄。Enter 或 S 采样，Q 退出。新会话的 J4 诊断不占正式编号。
 """Single-owner Tk preview for the existing C01 eye-in-hand collector."""
 
 import time
@@ -9,8 +15,9 @@ import cv2
 import numpy as np
 
 from ..joints import joint_label
+from ..wrist_pairs import FIT, TOTAL
 from . import board, visual
-from .handeye import FIT, TOTAL, joint_status
+from .handeye import j4_diagnostic_allowed, joint_status
 
 BG, PANEL, TEXT, MUTED = "#0d1420", "#182437", "#edf4ff", "#b6c6d9"
 GREEN, GOLD, RED, BLUE = "#60e2b3", "#ffcb74", "#ff9292", "#77c6ff"
@@ -162,12 +169,21 @@ class Panel:
         finally:
             self.busy = False
 
-    def update_arm(self):
+    def update_arm(self) -> None:
         row = self.sample()
         self.last = time.monotonic()
-        self.joints_ok = row["outside_model"] == []
-        self.arm_status.configure(text="关节在模型范围内" if self.joints_ok else
-                                  "超限   " + "、".join(row["outside_model"]), fg=GREEN if self.joints_ok else RED)
+        diagnostic = j4_diagnostic_allowed(self.folder, row)
+        self.joints_ok = row["outside_model"] == [] or diagnostic
+        if diagnostic:
+            self.arm_status.configure(text="J4 超出模型范围，仅存诊断", fg=GOLD)
+        elif self.joints_ok:
+            self.arm_status.configure(text="关节在模型范围内", fg=GREEN)
+        else:
+            self.arm_status.configure(text="超限   " + "、".join(row["outside_model"]), fg=RED)
+        self.snap.configure(
+            text="复核并采样   Enter" if diagnostic else "采集本组   Enter",
+            bg=GOLD if diagnostic else GREEN,
+        )
         for i, label in enumerate(self.joints):
             out = f"J{i+1}" in row["outside_model"]
             label.configure(text=f"{row['state'][i]:+.2f}°", fg=RED if out else TEXT)
@@ -199,22 +215,23 @@ class Panel:
         self.snap.configure(state="normal" if ready else "disabled")
         self.win.after(20, self.tick)
 
-    def checked_sample(self):
+    def checked_sample(self) -> dict:
         row = self.sample()
-        if row["outside_model"]:
+        if row["outside_model"] and not j4_diagnostic_allowed(self.folder, row):
             raise ValueError("关节超限  " + joint_status(row, self.fk.limits, outside_only=True))
         return row
 
-    def capture(self):
+    def capture(self) -> None:
         if self.busy or self.snap["state"] == "disabled" or time.monotonic() - self.last_save < 0.8:
             return
         self.busy = True
         self.snap.configure(state="disabled")
         try:
             self.folder.mkdir(parents=True, exist_ok=True)
+            previous = len(self.tools)
             result = self.save(self.folder, self.tools, self.read, self.checked_sample, self.intr, self.digest)
             self.status_progress()
-            self.notice.configure(text=result, fg=GREEN)
+            self.notice.configure(text=result, fg=GREEN if len(self.tools) > previous else GOLD)
             if len(self.tools) == TOTAL:
                 self.drop_arm()
                 self.link.configure(text="采集完成，按 Q 退出", state="disabled")

@@ -1,3 +1,9 @@
+# 用途  只读显示固定板手眼采集进度、下一姿态和上一张的留白。
+# 环境  仓库根目录，conda activate dualarmlab，需要 Tk 窗口。
+# 入口  python -m scripts.DualArmLab.calibration.handeye_guide
+# 帮助  python -m scripts.DualArmLab.calibration.handeye_guide --help
+# 示例  python -m scripts.DualArmLab.calibration.handeye_guide --round 1 --session W01
+# 说明  另开终端运行，轮次和会话名与采集窗口一致。不占用相机或串口。
 """Read-only cue cards for a running manual C01 wrist capture. No camera or serial access."""
 
 import argparse
@@ -6,6 +12,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from .. import wrist_pairs
 from . import core, handeye, visual
 
 # Q03 location in the wrist image, approximate roll relative to P01, action.
@@ -50,9 +57,9 @@ def card(index: int, start: float | None = None) -> tuple[str, str, str]:
     return pos, roll, text
 
 
-def last_quality(folder: Path, n: int, intr: dict) -> str:
-    path = folder / f"P{n:02d}"
-    det = visual.detect(cv2.imread(str(path / "raw.png")), intr)
+def last_quality(folder: Path, n: int, intr: dict, rows: list[dict] | None = None) -> str:
+    path = folder / rows[n - 1]["image_file"] if rows else folder / f"P{n:02d}" / "raw.png"
+    det = visual.detect(cv2.imread(str(path)), intr)
     xy = np.vstack([det["marker_corners"], *[g[0].reshape(-1, 2) for g in det["contours"]]])
     margin = min(xy.min(), (np.array(intr["image_size"]) - 1 - xy).min())
     msg = f"P{n:02d} 已保存   ·   最小留白 {margin:.0f} px"
@@ -61,6 +68,8 @@ def last_quality(folder: Path, n: int, intr: dict) -> str:
     if n > 1:
 
         def pose(i):
+            if rows:
+                return np.array(rows[i - 1]["T_base_tool"])
             return np.array(core.read_yaml(folder / f"P{i:02d}" / "pair.yaml")["before"]["T_base_tool"])
 
         a = pose(n)
@@ -112,9 +121,22 @@ def show(folder: Path, intr: dict) -> None:
     def poll():
         nonlocal seen
         try:
-            n = next((i - 1 for i in range(1, 26) if not (folder / f"P{i:02d}" / "pair.yaml").is_file()), 25)
-            if n != seen:
-                anchor = core.read_yaml(folder / "P01" / "pair.yaml")["before"]["state"][4] if n else None
+            manifest = folder / "pairs.jsonl"
+            # 清单原子替换。只在进度变化时回读和解码，不在界面轮询中反复读取所有 PNG。
+            revision = (
+                manifest.stat().st_mtime_ns
+                if manifest.is_file()
+                else next(
+                    (i - 1 for i in range(1, 26) if not (folder / f"P{i:02d}" / "pair.yaml").is_file()), 25
+                )
+            )
+            if revision != seen:
+                rows = wrist_pairs.read_pairs(folder) if manifest.is_file() else None
+                n = len(rows) if rows else revision
+                anchor = None
+                if n:
+                    first = rows[0] if rows else core.read_yaml(folder / "P01" / "pair.yaml")["before"]
+                    anchor = first["state"][4]
                 if n == 25:
                     title.config(text="25 / 25   已保存")
                     position.config(text="请保持板、主摄、底座和腕摄支架不动")
@@ -131,8 +153,10 @@ def show(folder: Path, intr: dict) -> None:
                     if n < 24
                     else ""
                 )
-                last.config(text=last_quality(folder, n, intr) if n else "等待首张。不要靠开合夹爪凑姿态。")
-                seen = n
+                last.config(
+                    text=last_quality(folder, n, intr, rows) if n else "等待首张。不要靠开合夹爪凑姿态。"
+                )
+                seen = revision
         except (ValueError, KeyError, OSError, cv2.error, TypeError):
             last.config(text="上一组暂时无法复核，以采集窗口为准。")
         win.after(800, poll)

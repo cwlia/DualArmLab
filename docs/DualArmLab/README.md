@@ -117,6 +117,9 @@
 |---|---|---|
 | 设备与遥操作 | `python scripts/DualArmLab/so101.py --help` | 在 `dualarmlab` 环境中运行。`check` 只查看配置与路径，`preflight --watch` 只读两臂姿态。 |
 | 从臂位姿与工具偏移 | `python scripts/DualArmLab/so101.py pose --help` | 默认只读从臂。用 `--state` 或 `--motion-log` 离线复算。固定点拟合另用 `calibrate-tcp`。 |
+| J4 与 FK 验证 | `python scripts/DualArmLab/so101.py fk-check --help` | `--motion-log` 离线检查限位，`--collect` 按角度或探针基准表只读采点，`--samples` 离线复算。 |
+| 腕摄与工具位姿 | `python scripts/DualArmLab/so101.py wrist-capture --help` | 只读已卸力从臂和腕摄。新会话统一保存 `pairs.jsonl` 和原始 PNG，`--report` 离线复核。[现场顺序与交接](视觉标定与机械臂交接.md) |
+| 腕摄手眼求解 | `python scripts/DualArmLab/so101.py wrist-solve --help` | 用腕摄内参、配对图像和 `T_base_tool` 离线求 `T_tool_wrist`，另存留出报告。[20 + 5 组操作单](C01-handeye.md) |
 | 视觉标定核对 | `python scripts/DualArmLab/so101.py calibration-check --help` | [交接文件与验收](视觉标定与机械臂交接.md)。仅离线计算，默认读本机 C01 目录。 |
 | 双摄录像和统计 | `python scripts/DualArmLab/so101.py video --help` | 默认录制两路，`--measure-only` 只测新帧，`--report` 离线分析。`--teleop` 等待人工确认后才启动遥操。 |
 | 标准示教回放 | `python scripts/DualArmLab/so101.py replay --help` | 默认只回读一集动作。真机执行需要 `--execute` 和终端确认。 |
@@ -164,6 +167,8 @@
 每个通过状态与位置检查的跟随周期，在发送本帧目标前，分别组读一次从臂六轴的 `Present_Current` 和 `Present_Load`。原始日志中的 `current_raw`、`load_raw` 和 `status` 按 J1–J6 保存。保留驱动返回的符号和旧版 J6 单轴字段，未验证换算关系前，不将读数当作毫安或夹持力。状态码复用原有检查，发现异常时先记录状态并立即停止。读取失败同样停止跟随并请求卸力。明细中的缺失值留空，零值保留。
 
 停机前 2 秒以最后一次跟随尝试为截止点，包含被拦截的末帧。明细中的偏差为上一帧下发目标减去当前实测位置，单位为编码器刻度，首帧使用原位保持目标。缺帧时不跨帧计算。摘要显示偏差的绝对值和窗口内峰值。旧版日志仍按当次设置显示停机容差。
+
+人工数采用 `so101.py record`。先做一次试录，核对双摄和遥操日志的 `video_id`，再进行标注、质检和导出。详见[人工示教与离线导出](运行与联调.md#人工示教与离线导出)。
 
 纯遥操日志中，`fps_cap` 是频率上限，`step_raw` 为 `null` 表示关闭逐帧限步，`dt_ms` 是相邻控制循环的实际时间差，`feedback_read_ms` 是两次组读的合计耗时。原生 `lerobot-record` 读取 `so101.yaml` 后按 `dataset.fps` 同步调度动作和采样，当前为 30 Hz。项目遥操另按 60 Hz 上限运行。双摄各请求 30 FPS，详见[测速与时序检查](运行与联调.md)。
 

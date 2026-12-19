@@ -55,13 +55,20 @@ TIME_BASE = Fraction(1, 90000)
 FRAME_TIMEOUT = 1.0
 
 
-def camera_specs(path: Path) -> dict[str, OpenCVCameraConfig]:
+def camera_specs(path: Path, *, wrist_only: bool = False) -> dict[str, OpenCVCameraConfig]:
+    """默认配置优先使用本机绑定的机位。腕摄标定不要求主摄在线。"""
     raw = yaml.safe_load(path.read_text(encoding="utf-8"))["robot"]["cameras"]
     ports = local_camera_paths() if path == CONFIG else {}
-    if ports and set(ports) != set(VIEWS):
+    roles = ("wrist",) if wrist_only else tuple(VIEWS)
+    if ports and not set(roles).issubset(ports):
+        if wrist_only:
+            raise ValueError("当前仅绑定主摄，腕摄采集需要绑定腕摄")
         raise ValueError("当前为单摄测试模式，双摄录像需要分别绑定主摄和腕摄")
-    specs = {}
-    for key, label in VIEWS.items():
+    specs: dict[str, OpenCVCameraConfig] = {}
+    for key in roles:
+        label = VIEWS[key]
+        if key not in raw:
+            raise ValueError(f"配置缺少{label} {key}")
         if ports:
             raw[key]["index_or_path"] = ports[key]
         spec = draccus.decode(CameraConfig, raw[key])
@@ -75,7 +82,17 @@ def camera_specs(path: Path) -> dict[str, OpenCVCameraConfig]:
         if not (spec.width and spec.height and spec.fps):
             raise ValueError(f"请配置{label}的宽度、高度和帧率")
         specs[key] = replace(spec, index_or_path=int(match[1]), color_mode=ColorMode.RGB)
-    if specs["top"].index_or_path == specs["wrist"].index_or_path:
+    if wrist_only:
+        # 本机只绑定腕摄时主摄已禁用，不能再用默认主摄路径判重。
+        top = ports.get("top")
+        if not ports and isinstance(raw.get("top"), dict):
+            top = raw["top"].get("index_or_path")
+        duplicate = isinstance(top, str) and Path(top).resolve() == Path(
+            f"/dev/video{specs['wrist'].index_or_path}"
+        )
+    else:
+        duplicate = specs["top"].index_or_path == specs["wrist"].index_or_path
+    if duplicate:
         raise ValueError("两路指向同一相机，请核对设备路径")
     return specs
 
@@ -231,7 +248,7 @@ def record(
 
 @contextmanager
 def open_cameras(specs: dict[str, OpenCVCameraConfig]) -> Iterator[dict[str, OpenCVCamera]]:
-    """固定两路各等首帧最多 6 秒，任一路失败时关闭已连接的相机。"""
+    """每路各等首帧最多 6 秒，任一路失败时关闭已连接的相机。"""
     with ExitStack() as stack:
         cameras = {}
         for key, spec in specs.items():
@@ -276,7 +293,7 @@ def camera_process(folder: Path, stop: Event, heartbeat: Synchronized, args: arg
         heartbeat.value = 0.0
 
 
-def confirm_teleop(healthy: Callable[[], bool], launch: Callable[[], None], *, preview: bool = True) -> None:
+def confirm_teleop(healthy: Callable[[], bool], launch: Callable[[], None], *, preview: bool = True) -> bool:
     if not healthy():
         raise RuntimeError("双摄未就绪，未启动遥操")
     if preview:
@@ -287,13 +304,14 @@ def confirm_teleop(healthy: Callable[[], bool], launch: Callable[[], None], *, p
     answer = input("在本终端输入 y 并回车，启动真机遥操（对齐后立即上力跟随）。其他输入结束录像 > ")
     if answer.strip().lower() != "y":
         print("已取消遥操。")
-        return
+        return False
     if not healthy():
         raise RuntimeError("双摄录像已中断，未启动遥操")
     launch()
+    return True
 
 
-def run(args: argparse.Namespace) -> None:
+def run(args: argparse.Namespace) -> Path | None:
     if args.teleop:
         if not sys.stdin.isatty():
             raise ValueError("真机遥操需要在交互终端中手动确认")
@@ -318,6 +336,7 @@ def run(args: argparse.Namespace) -> None:
             and time.perf_counter() - heartbeat.value < FRAME_TIMEOUT
         )
 
+    confirmed = False
     worker.start()
     try:
         while worker.is_alive() and not heartbeat.value:
@@ -330,7 +349,11 @@ def run(args: argparse.Namespace) -> None:
         mode = "只测帧率，不保存画面" if args.measure_only else "正在分别录制 wrist.mp4 和 top.mp4"
         print(f"双摄已就绪，{mode}。可在本终端按 Ctrl+C 停止。", flush=True)
         if args.teleop:
-            confirm_teleop(healthy, lambda: so101.main(["teleoperate"]), preview=not args.no_preview)
+
+            def launch() -> None:
+                so101.main(["teleoperate"], video_id=folder.name)
+
+            confirmed = confirm_teleop(healthy, launch, preview=not args.no_preview)
         else:
             worker.join()
     except (KeyboardInterrupt, EOFError):
@@ -352,6 +375,7 @@ def run(args: argparse.Namespace) -> None:
     else:
         from video_stats import report
     report(folder)
+    return folder if confirmed else None
 
 
 if __name__ == "__main__":

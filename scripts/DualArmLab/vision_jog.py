@@ -1,3 +1,9 @@
+# 用途  主摄诊断与从臂 J1 小幅往返联调，默认仅预演。
+# 环境  仓库根目录，conda activate dualarmlab
+# 入口  python -m scripts.DualArmLab.vision_jog
+# 帮助  python -m scripts.DualArmLab.vision_jog --help
+# 示例  python -m scripts.DualArmLab.vision_jog --round 1 --diagnostic "$DIAGNOSTIC" --port "$PORT"
+# 说明  预演读取主摄与已卸力的从臂。仅 --execute 加现场方向确认可上力。
 """主摄与从臂联调。诊断坐标仅供比较，点动方向必须由现场人员独立指定。"""
 
 import argparse
@@ -77,13 +83,13 @@ def sample(bus) -> dict:
     return raw
 
 
-def plan(bus, fk, raw: dict, key: str) -> tuple[list, np.ndarray, np.ndarray]:
+def plan(bus, fk, raw: dict[str, int], key: str) -> tuple[list[dict[str, float]], np.ndarray, np.ndarray]:
     """只由实测关节和人工选择生成轨迹。视觉估计不参与舵机目标计算。"""
     from . import teleop_guard as guard
 
     counts = bus.resolution(bus.motors[PAN].model) - 1
     ticks = min(11, counts // 360)
-    actions = []
+    actions: list[dict[str, float]] = []
     last = raw
     for delta in offsets(SIGNS[key], ticks):
         goal = {**raw, PAN: raw[PAN] + delta}
@@ -112,10 +118,16 @@ class JogLog(MotionLog):
     def __init__(self, directory: Path):
         super().__init__("replay", directory=directory)
         self.angles: list[float] = []
+        self.origin_deg: float | None = None
+        self.verified = 0
 
     def frame(self, start: float, data: dict) -> None:
         if data.get("write_ok") and "state" in data:
+            if self.origin_deg is None:
+                self.origin_deg = data["action"][0]
             self.angles.append(data["state"][0])
+        if data.get("goal_verified"):
+            self.verified += 1
         super().frame(start, data)
 
 
@@ -167,33 +179,47 @@ def run(args: argparse.Namespace) -> None:
             print("未输入有效方向，已取消，未上力。")
             return
         fresh = capture_scene(setup, tracker)
-        now = sample(bus)
-        compare(points, fresh, raw, now)
-        actions, _, _ = plan(bus, fk, now, key)
+
+        def plan_from_hold(current: dict[str, int]) -> list[dict[str, float]]:
+            # 沿用预演的场景和姿态容差。J2–J6 保持最新原位，不追旧的绝对位置。
+            compare(points, fresh, raw, current)
+            return plan(bus, fk, current, key)[0]
+
         with JogLog(folder / "运动联调").session() as log:
             log.event(
                 "vision_preview",
                 operator_choice=key,
+                preview_raw=raw,
                 diagnostic_sha256=tracker.source,
                 targets_mm=fresh.tolist(),
                 allowed_for_motion=False,
             )
             from . import teleop_guard as guard
 
-            executor.run_automatic(follower, log, actions=actions)
+            executor.run_automatic(follower, log, actions=plan_from_hold, verify_goals=True)
             torque = guard.torque_state(bus)
             status = guard.read_status(bus, "从臂")
             log.event("post_motion", torque=torque, status=status)
             if any(torque.values()):
                 raise RuntimeError("退出后仍有力矩，请保持距离并立即检查供电")
-        if not log.angles:
-            raise ValueError("缺少实际运动反馈，请检查日志")
-        changes = np.subtract(log.angles, actions[0][PAN])
-        print(
-            f"上力期间 J1 实测变化范围 {changes.min():+.2f}° 至 {changes.max():+.2f}°，末帧 {changes[-1]:+.2f}°"
-        )
-        if max(changes * SIGNS[key]) < 0.4 or abs(changes[-1]) > 0.4 or max(abs(changes)) > 1.5:
-            raise ValueError("反馈与小幅往返预期不符，暂停下一步并复查日志。")
+            print(f"六轴目标寄存器回读一致 {log.verified}/{len(log.angles)} 帧，位置反馈独立判定。")
+            if log.verified != len(log.angles):
+                raise RuntimeError("目标回读记录不完整，暂停联调")
+            if not log.angles or log.origin_deg is None:
+                raise ValueError("缺少实际运动反馈，请检查日志")
+            changes = np.subtract(log.angles, log.origin_deg)
+            print(
+                f"上力期间 J1 实测变化范围 {changes.min():+.2f}° 至 {changes.max():+.2f}°，末帧 {changes[-1]:+.2f}°"
+            )
+            log.event(
+                "jog_feedback",
+                verified_frames=log.verified,
+                min_deg=float(changes.min()),
+                max_deg=float(changes.max()),
+                final_deg=float(changes[-1]),
+            )
+            if max(changes * SIGNS[key]) < 0.4 or abs(changes[-1]) > 0.4 or max(abs(changes)) > 1.5:
+                raise ValueError("反馈与小幅往返预期不符，暂停下一步并复查日志。")
 
 
 def main() -> None:

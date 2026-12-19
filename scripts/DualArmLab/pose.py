@@ -27,11 +27,11 @@ if TYPE_CHECKING or _placo_available:
     from lerobot.model.kinematics import RobotKinematics
 
 if TYPE_CHECKING or __package__:
-    from .geometry import BASE, TOOL, VERSION, fit_pivot, numbers, read_yaml, transform
+    from .geometry import BASE, MAX_STATIC_SPREAD_DEG, TOOL, VERSION, fit_pivot, numbers, read_yaml, transform
     from .interface import CONFIG_DIR
     from .joints import JOINTS, joint_label
 else:
-    from geometry import BASE, TOOL, VERSION, fit_pivot, numbers, read_yaml, transform
+    from geometry import BASE, MAX_STATIC_SPREAD_DEG, TOOL, VERSION, fit_pivot, numbers, read_yaml, transform
     from interface import CONFIG_DIR
     from joints import JOINTS, joint_label
 
@@ -41,20 +41,55 @@ IDENTITY = ("source", "arm_id", "servo_calibration_sha256", "model_sha256")
 Row = dict[str, Any]
 
 
+class UnstableSampleError(ValueError):
+    """仅可重采的姿态问题。硬件或通信错误必须向外抛出并关闭设备。"""
+
+
+def read_window(sample: Callable[[], Row], duration_ms: int = 120) -> list[Row]:
+    """测量一小段静止窗口，按实际反馈时间采样，不假设固定控制频率。"""
+    rows = [sample()]
+    deadline = time.perf_counter() + 1
+    while rows[-1]["t_state_ns"] - rows[0]["t_state_ns"] < duration_ms * 1_000_000:
+        time.sleep(0.005)
+        row = sample()
+        if row["t_state_ns"] <= rows[-1]["t_state_ns"] or time.perf_counter() > deadline:
+            raise RuntimeError("从臂采样超时或时钟未递增")
+        rows.append(row)
+    return rows
+
+
+def check_still(rows: list[Row], *, check_model: bool = True) -> list[float]:
+    """用全窗口检查运动和越界，不平均角度或裁剪原读数。"""
+    if len(rows) < 3:
+        raise UnstableSampleError("窗口内从臂读数不足 3 次")
+    outside = sorted({joint for row in rows for joint in row["outside_model"]})
+    if check_model and outside:
+        raise UnstableSampleError(f"{', '.join(outside)} 超出模型范围")
+    spread = np.ptp([r["state"][:5] for r in rows], axis=0)
+    if spread.max() > MAX_STATIC_SPREAD_DEG:
+        raise UnstableSampleError(f"J{spread.argmax() + 1} 变化 {spread.max():.3f}°，请保持静止")
+    return spread.tolist()
+
+
+def model_limits(raw: bytes) -> dict[str, np.ndarray]:
+    """读取锁定的几何模型，限位只用于判定模型适用范围。"""
+    root = ET.fromstring(raw)
+    limits = {}
+    for name in ARM_JOINTS:
+        limit = root.find(f"joint[@name='{name}']/limit")
+        if limit is None:
+            raise ValueError(f"模型缺少 {name} 限位")
+        limits[name] = np.rad2deg([float(limit.attrib[k]) for k in ("lower", "upper")])
+    return limits
+
+
 class FollowerFK:
     """一个实例复用一条 Placo 链。单线程使用，不连接设备。"""
 
     def __init__(self) -> None:
         raw = MODEL.read_bytes()
         self.model_sha256 = hashlib.sha256(raw).hexdigest()
-        # 只解析随代码锁定的本地几何模型。限位用于提示模型适用范围，不改动反馈。
-        root = ET.fromstring(raw)
-        self.limits = {}
-        for name in ARM_JOINTS:
-            limit = root.find(f"joint[@name='{name}']/limit")
-            if limit is None:
-                raise ValueError(f"模型缺少 {name} 限位")
-            self.limits[name] = np.rad2deg([float(limit.attrib[k]) for k in ("lower", "upper")])
+        self.limits = model_limits(raw)
         try:
             require_package("placo", extra="kinematics")
             self.model = RobotKinematics(str(MODEL), target_frame_name=TOOL, joint_names=list(ARM_JOINTS))
@@ -129,16 +164,20 @@ def read_follower(fk: FollowerFK, *, manual: bool = False) -> Iterator[Callable[
         def sample() -> Row:
             check_manual()
             teleop_guard.read_status(bus, "从臂")
+            started = time.perf_counter_ns()
             raw = teleop_guard._position_feedback(bus, follower=True)
             timestamp = time.perf_counter_ns()
             q = teleop_guard._units(bus, raw)
-            return fk.compute(
+            row = fk.compute(
                 [q[name] for name in JOINTS],
                 t_state_ns=timestamp,
                 source="follower",
                 arm_id=arm.device.id,
                 servo_calibration_sha256=digest,
             )
+            row["t_position_read_start_ns"] = started
+            row["follower_raw"] = {joint_label(name): raw[name] for name in JOINTS}
+            return row
 
         yield sample
 
@@ -155,6 +194,14 @@ def _rows(path: Path) -> Iterator[Row]:
             yield row
 
 
+def frame_state(frame: Row) -> object:
+    """日志只取实测值。兼容旧版 follower 字典和新版 state 向量。"""
+    state = frame.get("state")
+    if state is None and isinstance(frame.get("follower"), dict):
+        return [frame["follower"].get(f"J{i}") for i in range(1, 7)]
+    return state
+
+
 def log_poses(fk: FollowerFK, path: Path, seq: int | None) -> Iterator[Row]:
     """只读新日志的 state 或旧日志的 follower。旧日志没有纳秒时钟时保留空值。"""
     found = False
@@ -167,9 +214,7 @@ def log_poses(fk: FollowerFK, path: Path, seq: int | None) -> Iterator[Row]:
             not isinstance(status, dict) or any(status.get(f"J{i}") != 0 for i in range(1, 7))
         ):
             raise ValueError(f"日志第 {index} 帧从臂状态码异常或不完整")
-        state = frame.get("state")
-        if state is None and isinstance(frame.get("follower"), dict):
-            state = [frame["follower"].get(f"J{i}") for i in range(1, 7)]
+        state = frame_state(frame)
         if state is None:
             raise ValueError(f"日志第 {index} 帧缺少从臂实测 state 或 follower")
         row = fk.compute(state, t_state_ns=frame.get("t_state_ns"), source="log")
@@ -181,7 +226,7 @@ def log_poses(fk: FollowerFK, path: Path, seq: int | None) -> Iterator[Row]:
         raise ValueError("运动日志未找到匹配的 frame，请核对 --seq")
 
 
-def _collect(fk: FollowerFK) -> list[Row]:
+def _collect(fk: FollowerFK, opening_tolerance: float) -> list[Row]:
     print("只读从臂，不改变力矩。保持同一固定点和开度，换不同朝向。静止后回车采样，输入 done 结束。")
     rows: list[Row] = []
     with read_follower(fk, manual=True) as sample:
@@ -192,9 +237,15 @@ def _collect(fk: FollowerFK) -> list[Row]:
             if answer:
                 print("回车采样，done 结束，Ctrl+C 取消。")
                 continue
-            row = sample()
-            if row["outside_model"]:
-                print(f"超出模型范围 {row['outside_model']}，本次未采用")
+            window = read_window(sample)
+            try:
+                check_still(window)
+            except UnstableSampleError as exc:
+                print(f"{exc}，请重采本点")
+                continue
+            row = window[len(window) // 2]
+            if any(abs(r["state"][5] - row["state"][5]) > opening_tolerance for r in window):
+                print("采样时 J6 开度变化超出容差，请固定探针后重采")
                 continue
             rows.append(row)
             print("实测 J1–J6", np.round(row["state"], 3))
@@ -322,7 +373,7 @@ def run(args: argparse.Namespace) -> None:
             raise ValueError("--opening-tolerance 应在 [0,100) 之间")
         if args.max_error_mm is not None and (not math.isfinite(args.max_error_mm) or args.max_error_mm <= 0):
             raise ValueError("--max-error-mm 必须为正的有限值")
-        samples = _collect(fk) if args.collect else _sample_rows(fk, args.samples)
+        samples = _collect(fk, args.opening_tolerance) if args.collect else _sample_rows(fk, args.samples)
         result = calibrate_tool(samples, args.kind, args.opening_tolerance)
         maximum = result["fit"]["max_mm"]
         if args.max_error_mm is not None and maximum > args.max_error_mm:

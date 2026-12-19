@@ -26,7 +26,7 @@ pytestmark = [pytest.mark.dataset, pytest.mark.hardware]
 def test_manual_start(monkeypatch: pytest.MonkeyPatch, answer: str, calls: int) -> None:
     launch = Mock()
     monkeypatch.setattr("builtins.input", lambda prompt: answer)
-    recorder.confirm_teleop(lambda: True, launch)
+    assert recorder.confirm_teleop(lambda: True, launch) is bool(calls)
     assert launch.call_count == calls
 
 
@@ -59,9 +59,12 @@ def test_resolve_configured_roles(monkeypatch: pytest.MonkeyPatch) -> None:
     specs = recorder.camera_specs(recorder.CONFIG)
     assert specs["wrist"].index_or_path == 12
     assert specs["top"].index_or_path == 4
+    assert recorder.camera_specs(recorder.CONFIG, wrist_only=True) == {"wrist": specs["wrist"]}
     monkeypatch.setattr(Path, "resolve", lambda path: Path("/dev/video4"))
     with pytest.raises(ValueError, match="同一相机"):
         recorder.camera_specs(recorder.CONFIG)
+    with pytest.raises(ValueError, match="同一相机"):
+        recorder.camera_specs(recorder.CONFIG, wrist_only=True)
     monkeypatch.setattr(Path, "is_char_device", lambda path: False)
     with pytest.raises(ValueError, match="未找到"):
         recorder.camera_specs(recorder.CONFIG)
@@ -238,13 +241,26 @@ def test_legacy_video_timing_and_invalid_rows(tmp_path: Path, capsys: pytest.Cap
 def test_video_local_camera_ports(monkeypatch: pytest.MonkeyPatch) -> None:
     top = "/dev/v4l/by-path/test-top-video-index0"
     wrist = "/dev/v4l/by-path/test-wrist-video-index0"
+    monkeypatch.setattr(recorder, "local_camera_paths", lambda: {"top": top})
+    with pytest.raises(ValueError, match="绑定腕摄"):
+        recorder.camera_specs(recorder.CONFIG, wrist_only=True)
     monkeypatch.setattr(recorder, "local_camera_paths", lambda: {"wrist": wrist})
     with pytest.raises(ValueError, match="单摄"):
         recorder.camera_specs(recorder.CONFIG)
-    monkeypatch.setattr(recorder, "local_camera_paths", lambda: {"wrist": wrist, "top": top})
-    monkeypatch.setattr(Path, "is_char_device", lambda path: True)
+    monkeypatch.setattr(Path, "is_char_device", lambda path: str(path) == wrist)
     monkeypatch.setattr(
         Path, "resolve", lambda path: Path({wrist: "/dev/video0", top: "/dev/video2"}[str(path)])
     )
+    # 启用单腕摄时，不应读取默认主摄。双机位都绑定但主摄离线时也能采腕摄。
+    wrist_specs = recorder.camera_specs(recorder.CONFIG, wrist_only=True)
+    assert set(wrist_specs) == {"wrist"} and wrist_specs["wrist"].index_or_path == 0
+    monkeypatch.setattr(recorder, "local_camera_paths", lambda: {"wrist": wrist, "top": top})
+    assert recorder.camera_specs(recorder.CONFIG, wrist_only=True) == wrist_specs
+    with pytest.raises(ValueError, match="未找到主摄"):
+        recorder.camera_specs(recorder.CONFIG)
+    monkeypatch.setattr(Path, "is_char_device", lambda path: True)
     specs = recorder.camera_specs(recorder.CONFIG)
     assert specs["wrist"].index_or_path == 0 and specs["top"].index_or_path == 2
+    monkeypatch.setattr(Path, "resolve", lambda path: Path("/dev/video0"))
+    with pytest.raises(ValueError, match="同一相机"):
+        recorder.camera_specs(recorder.CONFIG, wrist_only=True)
