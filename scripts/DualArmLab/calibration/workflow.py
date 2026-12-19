@@ -270,11 +270,15 @@ def models(root: Path) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
     return setup, intr, ext
 
 
-def evaluate_validation(root: Path) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+def evaluate_validation(
+    root: Path, *, block_only: bool = False
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Check raw held-out observations without touching the source round."""
     setup, intr, ext = models(root)
     with (root / "validation_input.csv").open(encoding="utf-8", newline="") as stream:
         rows = list(csv.DictReader(stream))
+    if block_only:
+        rows = [r for r in rows if r["surface"] != "box_rim"]
     image_hashes = {}
     for row in rows:
         path = root / row["image"]
@@ -287,7 +291,7 @@ def evaluate_validation(root: Path) -> tuple[list[dict[str, Any]], dict[str, Any
         ):
             raise ValueError("Use held-out validation images, not extrinsic fitting images")
         image_hashes[row["image"]] = meta["image_sha256"]
-    output, summary = validate_rows(rows, setup, intr, ext)
+    output, summary = validate_rows(rows, setup, intr, ext, block_only=block_only)
     summary.update(
         intrinsics_sha256=digest(root / "top_intrinsics.yaml"),
         extrinsics_sha256=digest(root / "top_to_base.yaml"),

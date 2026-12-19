@@ -9,6 +9,7 @@
 import json
 import shutil
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -220,7 +221,8 @@ def test_j4_gui_preview_and_legacy_capture(tmp_path: Path) -> None:
     row = {"outside_model": ["J4"], "state": [96.0]}
     panel.sample.return_value = row
     gui.Panel.update_arm(panel)
-    assert panel.joints_ok and "诊断" in panel.arm_status.configure.call_args.kwargs["text"]
+    assert panel.joints_ok
+    panel.text.set.assert_any_call(panel.arm_status, "J4 超出模型范围，仅存诊断", gui.GOLD)
     assert gui.Panel.checked_sample(panel) is row
     row["outside_model"] = ["J4", "J2"]
     gui.Panel.update_arm(panel)
@@ -235,6 +237,129 @@ def test_j4_gui_preview_and_legacy_capture(tmp_path: Path) -> None:
     assert not panel.joints_ok
     with pytest.raises(ValueError, match="超限"):
         gui.Panel.checked_sample(panel)
+
+
+@pytest.fixture
+def wrist_window(monkeypatch: pytest.MonkeyPatch):
+    tk = pytest.importorskip("tkinter")
+    from tkinter import font
+
+    try:
+        win = tk.Tk()
+    except tk.TclError as exc:
+        pytest.skip(f"Tk display unavailable: {exc}")
+    try:
+        win.withdraw()
+        win.overrideredirect(True)
+        win.attributes("-alpha", 0.0)
+        # Exercise the Linux Tk build without CJK fonts. Never run the camera startup timer.
+        monkeypatch.setattr(font, "families", lambda _: ())
+        monkeypatch.setattr(win, "after", Mock())
+        monkeypatch.setattr(win, "mainloop", Mock())
+        monkeypatch.setattr(tk, "Tk", lambda: win)
+        yield win
+    finally:
+        win.destroy()
+
+
+def test_wrist_preview_resize_and_disabled_capture(wrist_window, tmp_path: Path) -> None:
+    from scripts.DualArmLab.calibration import handeye_gui as gui
+    from scripts.DualArmLab.calibration.preview_text import _cjk_font, preview_size
+    from scripts.DualArmLab.joints import JOINTS
+
+    win = wrist_window
+    limits = {name: (-157.2, 162.8) for name in JOINTS if name != "gripper"}
+    fk = SimpleNamespace(limits=limits)
+    panel = gui.Panel(win, tmp_path / "W01", {}, _camera(), "", [], fk, Mock(), Mock())
+    frame = np.zeros((480, 640, 3), np.uint8)
+    panel.read = lambda: frame
+    panel.sample = lambda: {"state": [-110.0, 100.0, -96.8, -95.0, 162.8], "outside_model": []}
+    win.deiconify()
+    for size in ("880x590", "1350x890", "1600x660", "940x1050"):
+        win.geometry(size)
+        win.update()
+        panel.tick()
+        win.update()
+        assert panel.photo.width() * 3 == panel.photo.height() * 4
+        assert (panel.photo.width(), panel.photo.height()) == preview_size(
+            panel.video.winfo_width(), panel.video.winfo_height()
+        )
+        assert panel.snap["state"] == "disabled"
+        assert panel.covers[panel.snap].winfo_ismapped()
+        assert "ID7" in panel.tip.cget("text")
+        assert panel.joints[0].cget("text") == "-110.00°"
+        if _cjk_font(14, False) is not None:
+            assert panel.tip.cget("image") and panel.covers[panel.snap].cget("image")
+            for widget in (panel.tip, panel.progress, *panel.joints[0].master.winfo_children()):
+                assert widget.winfo_ismapped()
+                assert widget.winfo_reqwidth() <= widget.winfo_width()
+                assert widget.winfo_reqheight() <= widget.winfo_height()
+    panel.capture()
+    panel.save.assert_not_called()
+    panel.camera_error(RuntimeError("模拟断开"))
+    win.update()
+    assert panel.placeholder.winfo_ismapped() and panel.link.cget("text") == "重试打开腕摄"
+    assert not panel.covers[panel.link].winfo_ismapped()
+
+
+def test_wrist_preview_requires_confirmation_and_board(
+    wrist_window, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from scripts.DualArmLab.calibration import handeye_gui as gui
+
+    intr = _camera()
+    _, _, wrist = truth()
+    image = synthetic.render(
+        np.array(intr["camera_matrix"]), np.zeros(5), wrist[0][:3, :3], wrist[0][:3, 3] * 1000
+    )[:480, :640]
+    sample = Mock(return_value={"state": [0.0] * 6, "outside_model": []})
+    connect = Mock(return_value=nullcontext(sample))
+    fk = SimpleNamespace(limits={"shoulder_pan": (-110.0, 110.0)})
+    panel = gui.Panel(
+        wrist_window, tmp_path / "W01", {}, intr, "", [], fk, connect, Mock(return_value="模拟采集")
+    )
+    panel.read = lambda: cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
+    dialog = Mock(side_effect=[SimpleNamespace(result=None), SimpleNamespace(result=True)])
+    monkeypatch.setattr(gui, "TeachDialog", dialog)
+    with panel.arm:
+        panel.link_arm()
+        panel.tick()
+        connect.assert_not_called()
+        assert panel.found and panel.snap["state"] == "disabled"
+        panel.link_arm()
+        panel.tick()
+        connect.assert_called_once_with(fk, manual=True)
+        assert panel.snap["state"] == "normal"
+        panel.snap.invoke()
+        panel.save.assert_called_once()
+
+
+def test_wrist_guide_fits_all_poses(wrist_window, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from scripts.DualArmLab.calibration.preview_text import _cjk_font
+
+    win = wrist_window
+    feedback = "P20 已保存   ·   最小留白 12 px。下张先退远一点。\n与此前最接近的朝向差 1.0°。建议下张改变俯仰或滚转。"
+    monkeypatch.setattr(handeye_guide, "last_quality", lambda *_: feedback)
+    handeye_guide.show(tmp_path, {})
+    poll = win.after.call_args.args[1]
+    win.deiconify()
+    labels = win.winfo_children()
+    for n in range(26):
+        if n:
+            slot = tmp_path / f"P{n:02d}"
+            slot.mkdir()
+            (slot / "pair.yaml").write_text("before: {state: [0, 0, 0, 0, 105]}\n", encoding="utf-8")
+            poll()
+        assert (f"P{n + 1:02d}" if n < 25 else "已保存") in labels[0].cget("text")
+        assert any("按 S" in label.cget("text") for label in labels) == (n < 25)
+        for size in ("340x470", "430x600", "600x850"):
+            win.geometry(size)
+            win.update()
+            if _cjk_font(14, False) is not None:
+                for label in labels:
+                    assert label.cget("image") and label.winfo_ismapped()
+                    assert label.winfo_reqwidth() <= label.winfo_width()
+                    assert label.winfo_reqheight() <= label.winfo_height()
 
 
 def test_shared_manifest_rejects_mismatched_inputs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -234,9 +234,18 @@ def _check_profile(row: dict, intr: dict, digest: str, batch: str | None) -> Non
         need(row["calibration_id"] == batch, "采集批次与主摄 calibration_id 不一致")
 
 
-def _session(folder: Path, intr: dict, digest: str, batch: str | None = None) -> tuple:
+def _session(
+    folder: Path, intr: dict, digest: str, batch: str | None = None, *, j3_offset_deg: float | None = None
+) -> tuple:
     if not (folder / "pairs.jsonl").exists():
+        need(j3_offset_deg is None, "J3 候选求解需要含原始关节反馈的 pairs.jsonl")
         return _legacy_pairs(folder, intr, digest)
+    fk = None
+    if j3_offset_deg is not None:
+        from ..pose import FollowerFK
+
+        need(not intr["synthetic"], "J3 候选求解仅用于实测配对")
+        fk = FollowerFK()
     tools, wrist, inputs = [], [], []
     seen = set()
     first = None
@@ -246,6 +255,9 @@ def _session(folder: Path, intr: dict, digest: str, batch: str | None = None) ->
             _check_profile(row, intr, digest, batch)
         try:
             a, _ = fk_row(row, synthetic=intr["synthetic"])
+            if fk is not None and j3_offset_deg is not None:
+                candidate = fk.j3_candidate(row, j3_offset_deg)
+                a = transform(candidate["T_base_tool"], "候选 T_base_tool")
             sha = row["image_sha256"]
             need(sha not in seen, "重复使用同一张原图")
             seen.add(sha)
@@ -419,11 +431,11 @@ def collect(folder, setup, intr, digest, *, gui: bool = False, batch: str | None
                 continue
 
 
-def deliver(folder, intr, digest, batch):
+def deliver(folder: Path, intr: dict, digest: str, batch: str, *, j3_offset_deg: float | None = None) -> Path:
     need(isinstance(batch, str) and bool(batch.strip()), "填写与主摄相同的 calibration_id")
     need(core.camera_role(intr) == "wrist" and type(intr["synthetic"]) is bool, "腕摄角色或来源不明确")
     capture.require_live_size(intr["image_size"])
-    tool, wrist, inputs, first = _session(folder, intr, digest, batch.strip())
+    tool, wrist, inputs, first = _session(folder, intr, digest, batch.strip(), j3_offset_deg=j3_offset_deg)
     need(first is not None, "未找到清单或 P01 配对，请核对会话目录")
     manifest = "sample_id" in first
     if manifest:
@@ -472,6 +484,23 @@ def deliver(folder, intr, digest, batch):
         board_sha256=intr["board_sha256"],
         printed_center_distance_mm=board.printed_center_distance(intr),
     )
+    # 候选只输出单独的诊断报告，避免正式交接或控制程序误选同名外参。
+    if j3_offset_deg is not None:
+        report.update(
+            j3_offset_deg=float(j3_offset_deg),
+            allowed_for_motion=False,
+            T_tool_wrist=x.tolist(),
+        )
+        dest = folder / ("candidate-" + core.stamp())
+        with TemporaryDirectory(dir=folder) as tmp:
+            staging = Path(tmp) / "candidate"
+            core.write_yaml(staging / "j3_handeye.yaml", report)
+            staging.rename(dest)
+        print(dest)
+        print(
+            f"仅诊断，J3 偏差 {j3_offset_deg:+g}°，留出 RMS {report['held_out']['translation_rms_mm']:.3f} mm"
+        )
+        return dest
     dest = folder / ("result-" + core.stamp())
     with TemporaryDirectory(dir=folder) as tmp:
         staging = Path(tmp) / "result"
@@ -493,7 +522,10 @@ def main():
     source.add_argument("--session", help="固定板会话编号，换板位必须新建")
     source.add_argument("--pairs-dir", type=Path, help="离线求解已有采集目录，直接读取 pairs.jsonl 或旧 Pxx")
     parser.add_argument("--calibration-id", help="同批主摄导出的 calibration_id，求解时必填")
+    parser.add_argument("--j3-offset-deg", type=float, help="仅离线复算，模型 J3 = 原始反馈 + 偏差（度）")
     args = parser.parse_args()
+    if args.j3_offset_deg is not None and (args.action != "solve" or not np.isfinite(args.j3_offset_deg)):
+        parser.error("--j3-offset-deg 仅用于 solve，须为有限值")
     if args.session is not None and not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", args.session):
         parser.error("会话名只能含字母、数字、下划线和短横线")
     if args.action == "collect" and args.pairs_dir is not None:
@@ -511,7 +543,7 @@ def main():
             print(f"本轮保存到 {folder}", flush=True)
             collect(folder, setup, intr, digest, gui=args.gui, batch=args.calibration_id)
         else:
-            deliver(folder, intr, digest, args.calibration_id)
+            deliver(folder, intr, digest, args.calibration_id, j3_offset_deg=args.j3_offset_deg)
     except (
         OSError,
         ValueError,

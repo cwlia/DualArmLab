@@ -20,6 +20,7 @@ import pytest
 import yaml
 
 from scripts.DualArmLab import fk_check, pose, so101, wrist_capture, wrist_pairs
+from scripts.DualArmLab.calibration import board, core, handeye
 
 EXAMPLES = Path(__file__).resolve().parents[2] / "examples/DualArmLab/calibration"
 
@@ -32,6 +33,99 @@ def fk() -> pose.FollowerFK:
 
 def write_rows(path: Path, rows: list[dict]) -> None:
     path.write_text("".join(json.dumps(r, allow_nan=False) + "\n" for r in rows), encoding="utf-8")
+
+
+def test_j3_candidate_preserves_feedback_and_limits(
+    fk: pose.FollowerFK, capsys: pytest.CaptureFixture[str]
+) -> None:
+    args = ["pose", "--state", "0", "0", "40", "10", "0", "25", "--json"]
+    so101.main(args)
+    original = json.loads(capsys.readouterr().out)
+    assert "j3_candidate" not in original
+    so101.main([*args, "--j3-offset-deg", "-6.2"])
+    result = json.loads(capsys.readouterr().out)
+    alt = result.pop("j3_candidate")
+    assert result == original
+    assert alt["allowed_for_motion"] is False and alt["status"] == "diagnostic_only"
+    expected = fk.compute([0, 0, 33.8, 10, 0, 25])
+    assert alt["model_state"] == expected["state"]
+    np.testing.assert_allclose(alt["T_base_tool"], expected["T_base_tool"])
+    for bad in ({"j3_candidate": alt}, {"model_sha256": "other"}, {"T_base_tool": alt["T_base_tool"]}):
+        with pytest.raises(ValueError):
+            fk.j3_candidate({**original, **bad}, -6.2)
+    with pytest.raises(ValueError, match="原始反馈超出"):
+        fk.j3_candidate(fk.compute([0, 0, -100, 0, 0, 0]), 6.2)
+    row = fk.compute([0, 0, -90.5, 0, 0, 0])
+    row["window_state"] = [row["state"], [0, 0, -90.75, 0, 0, 0]]
+    with pytest.raises(ValueError, match="候选角度超出"):
+        fk.j3_candidate(row, -6.2)
+    for extra in (["--j3-offset-deg", "nan"], ["--j3-offset-deg", "-6.2", "--tcp", "unused.yaml"]):
+        with pytest.raises(SystemExit):
+            so101.main([*args, *extra])
+        assert "J3 候选偏差" in capsys.readouterr().err
+
+
+def test_j3_wrist_replay_is_diagnostic_only(
+    fk: pose.FollowerFK, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    intr = {
+        "camera_role": "wrist",
+        "camera_identity": {"idVendor": "v", "idProduct": "p", "serial": "test"},
+        "synthetic": False,
+        "image_size": [640, 480],
+        "fourcc": "YUYV",
+        "camera_matrix": np.eye(3),
+        "distortion_coefficients": [0.0] * 5,
+        "board_sha256": "board",
+    }
+    with pytest.raises(ValueError, match="pairs.jsonl"):
+        handeye.deliver(tmp_path, intr, "mock", "batch", j3_offset_deg=-6.2)
+    (tmp_path / "pairs.jsonl").touch()
+    with pytest.raises(ValueError, match="实测配对"):
+        handeye.deliver(tmp_path, {**intr, "synthetic": True}, "mock", "batch", j3_offset_deg=-6.2)
+
+    # 由已知手眼变换和修正角生成板位姿。清单仍保存未修正的原始读数与 FK。
+    camera = np.eye(4)
+    camera[:3, 3] = [0.01, 0.04, -0.08]
+    target = np.eye(4)
+    target[:3, 3] = [0.3, 0.0, -0.15]
+    states = [(0, 30, 0), (10, 25, 25), (-15, 35, 12), (2, 45, -15), (5, 29, 8)]
+    pairs = []
+    for i, (pan, elbow, roll) in enumerate(states, 1):
+        row = fk.compute(
+            [pan, 5, elbow, 30, roll, 25],
+            source="follower",
+            t_state_ns=i,
+            arm_id="arm",
+            servo_calibration_sha256="servo",
+        )
+        row.update(
+            sample_id=i,
+            planned=len(states),
+            split="fit" if i < len(states) else "validation",
+            image_file=f"{i}.png",
+            image_sha256=str(i),
+            t_image_available_ns=i,
+            delta_ms=0,
+            camera_id=handeye.camera_id(intr),
+            board_id=board.GEOMETRY["board_id"],
+            image_wh=intr["image_size"],
+            fourcc=intr["fourcc"],
+            calibration_id="batch",
+        )
+        model = fk.compute([pan, 5, elbow - 6.2, 30, roll, 25])
+        pairs.append((row, np.linalg.inv(model["T_base_tool"] @ camera) @ target, str(i)))
+    monkeypatch.setattr(wrist_pairs, "iter_pairs", lambda _: iter(pairs))
+    monkeypatch.setattr(handeye, "observe", lambda image, _: (image, 0.0))
+    dest = handeye.deliver(tmp_path, intr, "mock", "batch", j3_offset_deg=-6.2)
+    assert dest.name.startswith("candidate-")
+    assert list(dest.iterdir()) == [dest / "j3_handeye.yaml"]
+    report = core.read_yaml(dest / "j3_handeye.yaml")
+    assert report["allowed_for_motion"] is False and report["physical_accuracy_verified"] is False
+    assert report["j3_offset_deg"] == -6.2 and report["fit"]["count"] == 4
+    assert report["held_out"]["count"] == 1 and report["held_out"]["translation_rms_mm"] < 1e-6
+    np.testing.assert_allclose(report["T_tool_wrist"], camera, atol=1e-9)
+    assert [row["state"][2] for row, _, _ in pairs] == [item[1] for item in states]
 
 
 def test_log_j4_uses_feedback_tracks_runs_and_invalid_rows(

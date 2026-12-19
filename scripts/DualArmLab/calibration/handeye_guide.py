@@ -14,6 +14,7 @@ import numpy as np
 
 from .. import wrist_pairs
 from . import core, handeye, visual
+from .preview_text import PreviewText
 
 # Q03 location in the wrist image, approximate roll relative to P01, action.
 STEPS = [
@@ -86,36 +87,45 @@ def show(folder: Path, intr: dict) -> None:
     win = tk.Tk()
     win.title("C01 摆位提示  ·  " + folder.name)
     win.configure(bg="#112034")
-    width = min(415, win.winfo_screenwidth() - 36)
-    win.geometry(f"{width}x625-12+70")
-    win.resizable(False, True)
+    width = min(430, win.winfo_screenwidth() - 36)
+    height = min(600, win.winfo_screenheight() - 112)
+    win.geometry(f"{width}x{height}-12+70")
+    win.minsize(340, 470)
     win.protocol("WM_DELETE_WINDOW", win.destroy)
+    win.bind("<Escape>", lambda _: win.destroy())
+    renderer = PreviewText(win, 18)
 
-    def label(size, color="#f1f6ff", bold=False):
+    def label(size: int, color: str = "#f1f6ff", bold: bool = False) -> tk.Label:
         w = tk.Label(
             win,
             bg="#112034",
             fg=color,
             anchor="w",
             justify="left",
-            wraplength=width - 42,
-            font=("Noto Sans CJK SC", size, "bold" if bold else "normal"),
+            wraplength=width - 34,
+            bd=0,
+            padx=0,
+            pady=0,
         )
+        renderer.style(w, size, bold)
         w.pack(fill="x", padx=17, pady=5)
         return w
+
+    def resize(event: tk.Event) -> None:
+        if event.widget is win:
+            for widget in win.winfo_children():
+                renderer.wrap(widget, event.width - 34)
+            renderer.resize(max(13, min(32, (event.width - 34) // 22, (event.height - 80) // 29)))
 
     title = label(15, "#64e8ce", True)
     position = label(13, "#ffffff", True)
     roll = label(11, "#ffcd7b", True)
     cue = label(12)
-    label(10, "#b5c9e3").config(
-        text="方向看腕摄里的中间圆。角度相对 P01，不逐组累加。看不全就减小偏移或退远，别动板。"
-    )
-    label(10, "#b5c9e3").config(
-        text="五圆和 ID7 完整，四周留白。托稳停 1～2 秒，在采集窗口按 S。提示窗不控制设备。"
-    )
+    direction = label(10, "#b5c9e3")
+    trigger = label(10, "#b5c9e3")
     last = label(10, "#ffcd7b")
     upcoming = label(10, "#90b9ff")
+    win.bind("<Configure>", resize)
     seen = -1
 
     def poll():
@@ -132,33 +142,43 @@ def show(folder: Path, intr: dict) -> None:
             )
             if revision != seen:
                 rows = wrist_pairs.read_pairs(folder) if manifest.is_file() else None
-                n = len(rows) if rows else revision
+                n = len(rows) if rows is not None else revision
                 anchor = None
                 if n:
                     first = rows[0] if rows else core.read_yaml(folder / "P01" / "pair.yaml")["before"]
                     anchor = first["state"][4]
                 if n == 25:
-                    title.config(text="25 / 25   已保存")
-                    position.config(text="请保持板、主摄、底座和腕摄支架不动")
-                    roll.config(text="")
-                    cue.config(text="托稳从臂，在采集窗口按 Q 退出，等待复核。")
+                    renderer.set(title, "25 / 25   已保存")
+                    renderer.set(position, "请保持板、主摄、底座和腕摄支架不动")
+                    renderer.set(roll, "")
+                    renderer.set(cue, "托稳从臂，在采集窗口按 Q 退出，等待复核。")
+                    renderer.set(direction, "")
+                    renderer.set(trigger, "")
                 else:
                     pos, turn, text = card(n, anchor)
-                    title.config(text=f"P{n + 1:02d}  /  25     " + ("求解" if n < 20 else "独立验证"))
-                    position.config(text="Q03    " + pos)
-                    roll.config(text=turn)
-                    cue.config(text=text)
-                upcoming.config(
-                    text=f"下一组 P{n + 2:02d}   ·   {STEPS[n + 1][0]}   ·   相对首张 {STEPS[n + 1][1]:+d}°"
+                    renderer.set(title, f"P{n + 1:02d}  /  25     " + ("求解" if n < 20 else "独立验证"))
+                    renderer.set(position, "Q03    " + pos)
+                    renderer.set(roll, turn)
+                    renderer.set(cue, text)
+                    renderer.set(
+                        direction, "看腕摄里的中心圆 Q03。角度相对 P01，不累加。看不全就退远一点，别动板。"
+                    )
+                    renderer.set(
+                        trigger,
+                        "五圆和 ID7 完整入镜，四周留白。托稳停 1～2 秒，在采集窗口按 S。提示窗不控制设备。",
+                    )
+                renderer.set(
+                    upcoming,
+                    f"下一组 P{n + 2:02d}   ·   {STEPS[n + 1][0]}   ·   相对首张 {STEPS[n + 1][1]:+d}°"
                     if n < 24
-                    else ""
+                    else "",
                 )
-                last.config(
-                    text=last_quality(folder, n, intr, rows) if n else "等待首张。不要靠开合夹爪凑姿态。"
+                renderer.set(
+                    last, last_quality(folder, n, intr, rows) if n else "等待首张。不要靠开合夹爪凑姿态。"
                 )
                 seen = revision
         except (ValueError, KeyError, OSError, cv2.error, TypeError):
-            last.config(text="上一组暂时无法复核，以采集窗口为准。")
+            renderer.set(last, "上一组暂时无法复核，以采集窗口为准。")
         win.after(800, poll)
 
     poll()

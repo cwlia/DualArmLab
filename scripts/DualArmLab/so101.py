@@ -22,6 +22,8 @@
 # 工具偏移拟合与主摄标定核对，交接格式见 docs/DualArmLab/视觉标定与机械臂交接.md
 # python scripts/DualArmLab/so101.py calibrate-tcp --help
 # python scripts/DualArmLab/so101.py calibration-check --calibration-dir examples/DualArmLab/calibration
+# 主摄单块悬停，默认只读新一轮方块和停放关节。加 --execute 后输入 HOVER 才移动
+# python scripts/DualArmLab/so101.py hover
 # 校准会写舵机和本机校准文件，仅在需要时选择对应的臂
 # python scripts/DualArmLab/so101.py calibrate leader
 # python scripts/DualArmLab/so101.py calibrate follower
@@ -51,8 +53,10 @@ import yaml
 
 if TYPE_CHECKING or __package__:
     from . import manual_collect
+    from .interface import HOVER_TRIAL_SPEEDS
 else:
     import manual_collect
+    from interface import HOVER_TRIAL_SPEEDS
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -91,6 +95,31 @@ def build_parser() -> argparse.ArgumentParser:
         sub.add_argument("role", choices=("leader", "follower"), help="leader 主臂，follower 从臂")
     preflight = command("preflight", "只读比对两臂姿态、舵机校准和目标范围，不启动力矩。", " --watch")
     preflight.add_argument("--watch", action="store_true", help="只读显示未对齐的关节，最多 45 秒")
+    hover = command(
+        "hover",
+        "主摄定位一个 20 mm 黑方块。保持当前夹爪开度，经示教起点悬停，可选自动回到起点。默认只读。",
+        " --execute",
+    )
+    hover.add_argument("--round", type=int, default=1, help="主摄内参轮次，默认 1")
+    hover.add_argument(
+        "--measurements", type=Path, help="同机实测索引，默认 ~/Work/DualArmLab/data/hover_trial.json"
+    )
+    hover.add_argument(
+        "--speed",
+        type=float,
+        choices=tuple(HOVER_TRIAL_SPEEDS),
+        default=1.5,
+        help="默认 1.5 倍（30°/秒、75 mm/秒），1 倍为 20°/秒、50 mm/秒",
+    )
+    route = hover.add_mutually_exclusive_group()
+    route.add_argument("--start-only", action="store_true", help="只到示教起点并保持，仍核对方块净空")
+    route.add_argument("--return-to-start", action="store_true", help="悬停 3 秒后返回本次示教起点并保持")
+    hover.add_argument("--start", type=Path, help="本轮使用 --save-start 另存的起点文件")
+    mode = hover.add_mutually_exclusive_group()
+    mode.add_argument("--save-start", type=Path, help="只读记录当前姿态为新起点，不覆盖已有文件")
+    mode.add_argument(
+        "--execute", action="store_true", help="输入 HOVER 或 START 执行，托稳后输入 RELEASE 卸力"
+    )
     pose = command(
         "pose",
         "默认只读从臂一次，输出底座系工具位姿。不给舵机写指令，不打开相机。",
@@ -150,6 +179,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--pairs-dir", type=Path, help="包含 pairs.jsonl 和原图的采集目录，也可读取旧 P01 布局"
     )
     solve.add_argument("--calibration-id", required=True, help="同批主摄交接文件中的 calibration_id")
+    for sub in (pose, solve):
+        sub.add_argument(
+            "--j3-offset-deg", type=float, help="诊断用，模型 J3 = 反馈 + 偏差（度），不改变实测值与限位"
+        )
 
     tcp = command(
         "calibrate-tcp",
@@ -287,6 +320,8 @@ def _handeye(args: argparse.Namespace) -> None:
         cmd.extend(["--pairs-dir", str(args.pairs_dir.expanduser().resolve())])
     if args.calibration_id is not None:
         cmd.extend(["--calibration-id", args.calibration_id])
+    if not collect and args.j3_offset_deg is not None:
+        cmd.extend(["--j3-offset-deg", str(args.j3_offset_deg)])
     if collect and not args.no_preview:
         cmd.append("--gui")
     result = subprocess.run(cmd, cwd=Path(__file__).resolve().parents[2], check=False)
@@ -307,6 +342,39 @@ def main(argv: list[str] | None = None, *, video_id: str | None = None) -> Path 
             else:
                 import pose
             pose.run(args)
+        elif args.action == "hover":
+            if args.save_start and (args.start or args.start_only or args.return_to_start):
+                parser.error("--save-start 只采集姿态，不能同时选择或前往起点")
+            # 和视觉标定入口一样，从项目根目录加载包，保留现场终端输入。
+            cmd = [
+                sys.executable,
+                "-m",
+                "scripts.DualArmLab.hover_trial",
+                "--resample",
+                str(args.speed),
+                "--round",
+                str(args.round),
+            ]
+            if args.measurements is not None:
+                cmd.extend(["--measurements", str(args.measurements.expanduser().resolve())])
+            if args.start_only:
+                cmd.append("--start-only")
+            if args.return_to_start:
+                cmd.append("--return-to-start")
+            if args.start:
+                cmd.extend(["--start", str(args.start.expanduser().resolve())])
+            if args.save_start:
+                cmd.extend(["--save-start", str(args.save_start.expanduser().resolve())])
+            if args.execute:
+                cmd.append("--execute")
+            root = Path(__file__).resolve().parents[2]
+            if __name__ == "__main__":
+                # 现场终端只保留控臂进程，Ctrl+C 直接走执行器的卸力清理。
+                os.chdir(root)
+                os.execv(sys.executable, cmd)
+            result = subprocess.run(cmd, cwd=root, check=False)
+            if result.returncode:
+                raise SystemExit(result.returncode)
         elif args.action == "fk-check":
             if TYPE_CHECKING or __package__:
                 from . import fk_check
