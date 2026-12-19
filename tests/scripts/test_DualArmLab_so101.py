@@ -466,6 +466,158 @@ def test_out_of_range_during_motion(pair: tuple, monkeypatch: pytest.MonkeyPatch
     follower.bus.disable_torque.assert_called_once()
 
 
+@pytest.mark.parametrize(
+    ("before", "feedback", "held"),
+    [(820, 1547, 1520), (816, 1519, 1516), (816, 1535, 1516)],
+)
+def test_teleop_j2_endpoint_recovery(
+    pair: tuple, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, before: int, feedback: int, held: int
+) -> None:
+    """Reproduce the three J2 stops with simulated registers, then retreat and resume."""
+    leader, follower = pair
+    follower.config.max_relative_target = None
+    for arm, low, high, pos in [(leader, 803, 3218, before), (follower, 1516, 3905, feedback)]:
+        cal = arm.bus.calibration["shoulder_lift"]
+        cal.range_min, cal.range_max = low, high
+        arm.bus.registers["Present_Position"]["shoulder_lift"] = pos
+
+    moves = iter([815, 816, 820])
+
+    def advance(delay: float) -> None:
+        pos = next(moves, None)
+        if pos is None:
+            raise KeyboardInterrupt
+        leader.bus.registers["Present_Position"].update(shoulder_lift=pos, shoulder_pan=2005)
+
+    monkeypatch.setattr(teleop_guard.time, "sleep", advance)
+    with pytest.raises(KeyboardInterrupt), motion_log.MotionLog(directory=tmp_path).session() as log:
+        teleop_guard.run_pair(*pair, 60, move=True, log=log)
+    (log_file,) = tmp_path.glob("*.jsonl")
+    rows = [json.loads(line) for line in log_file.read_text().splitlines()]
+    first, edge, jitter, resumed = [row for row in rows if row["event"] == "frame"]
+    assert first["command_raw"]["J2"] == held
+    assert edge["leader_raw"]["J2"] == 815
+    assert edge["action_requested"][1] == pytest.approx(-105.0989)
+    assert edge["requested_raw"]["J2"] == 1515
+    for row in (edge, jitter):
+        assert row["write_ok"] and row["boundary_held_raw"] == {"J2": held}
+        assert row["target_raw"]["J2"] == row["command_raw"]["J2"] == held
+        assert row["action_sent"][1] == pytest.approx((held - 2710.5) * 360 / 4095)
+        assert row["command_raw"]["J1"] == 2005
+    assert "boundary_held_raw" not in resumed and resumed["command_raw"]["J2"] == 1520
+    assert all(
+        1516 <= call.args[1]["shoulder_lift"] <= 3905 for call in follower.bus.sync_write.call_args_list
+    )
+    follower.bus.disable_torque.assert_called_once()
+
+
+@pytest.mark.parametrize("side", [-1, 1])
+def test_leader_endpoint_tolerance_only_during_tracking(
+    pair: tuple, monkeypatch: pytest.MonkeyPatch, side: int
+) -> None:
+    leader, follower = pair
+    endpoint = 2000 + side * 1000
+    leader_pos = leader.bus.registers["Present_Position"]
+    leader_pos["wrist_flex"] = endpoint + side
+    follower.bus.registers["Present_Position"]["wrist_flex"] = endpoint
+    with pytest.raises(ValueError, match="主臂 J4 实际位置"):
+        teleop_guard.run_pair(*pair, 60, move=True)
+    follower.bus.sync_write.assert_not_called()
+    leader_pos["wrist_flex"] = endpoint
+    moves = iter([endpoint + side, endpoint + 2 * side])
+
+    def advance(delay: float) -> None:
+        leader_pos["wrist_flex"] = next(moves)
+
+    monkeypatch.setattr(teleop_guard.time, "sleep", advance)
+    with pytest.raises(ValueError, match="主臂 J4 实际位置"):
+        teleop_guard.run_pair(*pair, 60, move=True)
+    assert follower.bus.sync_write.call_count == 3
+    assert all(call.args[1]["wrist_flex"] == endpoint for call in follower.bus.sync_write.call_args_list)
+    follower.bus.disable_torque.assert_called_once()
+
+
+def test_endpoint_jitter_does_not_restart_timer(pair: tuple, monkeypatch: pytest.MonkeyPatch) -> None:
+    leader, follower = pair
+    for arm in pair:
+        arm.bus.registers["Present_Position"]["shoulder_pan"] = 3000
+    clock = Mock(return_value=0.0)
+    moves = iter([(0.1, 3001), (0.2, 3000), (0.3, 3001), (0.36, 3000)])
+
+    def advance(delay: float) -> None:
+        clock.return_value, pos = next(moves)
+        leader.bus.registers["Present_Position"]["shoulder_pan"] = pos
+
+    monkeypatch.setattr(teleop_guard, "time", SimpleNamespace(monotonic=clock, sleep=advance))
+    with pytest.raises(ValueError, match="J1 持续越界"):
+        teleop_guard.run_pair(*pair, 60, move=True)
+    assert follower.bus.sync_write.call_count == 5
+    follower.bus.disable_torque.assert_called_once()
+
+
+@pytest.mark.parametrize(("offset", "lag"), [(14, 0), (1, 35)])
+def test_endpoint_rejects_excess_or_lag(pair: tuple, offset: int, lag: int) -> None:
+    leader, follower = (arm.bus for arm in pair)
+    name = "shoulder_lift"
+    follower.calibration[name].range_max = 2900
+    follower.calibration[name].range_min = 1100
+    previous = dict.fromkeys(leader.motors, 2000)
+    previous[name] = 2900
+    source = {**previous, name: 2900 + offset}
+    limits = teleop_guard._TeleopLimits()
+    with pytest.raises(ValueError, match="J2 目标"):
+        limits.request(leader, follower, source, source, previous, {**previous, name: 2900 - lag}, {})
+    follower.sync_write.assert_not_called()
+
+
+@pytest.mark.parametrize("source", ["replay", "rollout"])
+def test_automatic_execution_rejects_single_count_excess(pair: tuple, source: str) -> None:
+    bus = pair[1].bus
+    pos = bus.registers["Present_Position"]
+    pos["shoulder_lift"] = 1000
+    steps = teleop_guard._step_counts(bus, pair[1].config.max_relative_target)
+    arm = executor.Executor(bus, pos, steps, source, None)
+    arm.first = False
+    obs = executor.Observation([], pos, {}, {})
+    request = teleop_guard._units(bus, {**pos, "shoulder_lift": 999})
+    with pytest.raises(ValueError, match="J2 目标"):
+        arm.send_action(request, obs, 0.0, {})
+    bus.sync_write.assert_not_called()
+
+
+def test_teleop_boundary_holds_only_until_stable_retreat(pair: tuple) -> None:
+    """A jump cannot clear an active hold, even if the new sample lands in range."""
+    leader, follower = (arm.bus for arm in pair)
+    name = "shoulder_lift"
+    follower.calibration[name].range_min = 1100
+    follower.calibration[name].range_max = 2900
+    previous = dict.fromkeys(leader.motors, 2000)
+    previous[name] = 2900
+    limits = teleop_guard._TeleopLimits()
+    source = previous
+    for pos in (2905, 2913):
+        last, source = source, {**previous, name: pos}
+        trace = {}
+        desired = limits.request(leader, follower, source, last, previous, previous, trace)
+        assert trace["boundary_held_raw"] == {name: 2900}
+        assert teleop_guard.convert_action(follower, desired, previous, startup=False)[name] == 2900
+    with pytest.raises(ValueError, match="读数跳变"):
+        limits.request(leader, follower, {**previous, name: 2000}, source, previous, previous, {})
+
+
+@pytest.mark.parametrize("name", ["wrist_roll", "shoulder_lift"])
+def test_endpoint_margin_never_extends_follower_writes(pair: tuple, name: str) -> None:
+    follower = pair[1].bus
+    previous = follower.registers["Present_Position"].copy()
+    previous[name] = 3000
+    follower.registers["Present_Position"][name] = 3001
+    with pytest.raises(ValueError, match="实际位置"):
+        teleop_guard._position_feedback(follower, follower=True, previous_leader=previous)
+    with pytest.raises(ValueError, match="指令"):
+        teleop_guard._write_goals(follower, {**previous, name: 3001})
+    follower.sync_write.assert_not_called()
+
+
 def test_partial_torque_failure(pair: tuple) -> None:
     """Even a partial torque enable must run cleanup."""
     pair[1].bus.enable_torque.side_effect = ConnectionError("partial")

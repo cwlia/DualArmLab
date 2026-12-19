@@ -24,10 +24,10 @@ from lerobot.robots.so_follower import SO101Follower
 from lerobot.teleoperators.so_leader import SO101Leader
 
 if TYPE_CHECKING or __package__:
-    from .joints import joint_label, joint_values
+    from .joints import JOINTS, joint_label, joint_values
     from .motion_log import MotionLog
 else:
-    from joints import joint_label, joint_values
+    from joints import JOINTS, joint_label, joint_values
     from motion_log import MotionLog
 
 # 粗对齐只用于启动检查，不裁剪目标。
@@ -36,6 +36,14 @@ START_GRIP_POINTS = 20.0
 # 只放宽主臂 J6 闭合端读数。其余 J6 端点仍取 1% 行程与 12 刻度中的较小值。
 LEADER_GRIP_CLOSE_MARGIN_PERCENT = 2
 GRIP_FEEDBACK_MARGIN = 12
+# 仅在已有成功跟随帧后使用。STS3215 为 4095 刻度/圈，不向舵机写入这些软件阈值。
+EDGE_JOINTS = ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex")
+LEADER_EDGE_COUNTS = 1
+TARGET_EDGE_COUNTS = 13  # J2 两臂行程相差 26 刻度，每端 13。仅允许小幅、连续的越界。
+EDGE_STEP_COUNTS = 11  # 约 1°，不容忍突然跳到端点外
+EDGE_LAG_COUNTS = 34  # 约 3°，偏差过大时不能沿用上一目标
+EDGE_RELEASE_COUNTS = 2  # 退回两个刻度才解除保持，避免边界抖动反复重置超时
+EDGE_TIMEOUT_S = 0.25
 # 幻尔配套 LeRobot 纯遥操上限，独立于视频和数据集的帧率。
 MAX_FPS = 60
 MAX_SAMPLE_AGE_S = 0.2
@@ -133,7 +141,11 @@ def _check_mode(bus: SerialMotorsBus, role: str) -> None:
 
 
 def _position_feedback(
-    bus: SerialMotorsBus, *, follower: bool, trace: dict[str, object] | None = None
+    bus: SerialMotorsBus,
+    *,
+    follower: bool,
+    trace: dict[str, object] | None = None,
+    previous_leader: dict[str, int] | None = None,
 ) -> dict[str, int]:
     role = "从臂" if follower else "主臂"
     raw = _read(bus, "Present_Position")
@@ -148,6 +160,14 @@ def _position_feedback(
             margin = min(GRIP_FEEDBACK_MARGIN, span // 100)
             low -= margin if follower else span * LEADER_GRIP_CLOSE_MARGIN_PERCENT // 100
             high += margin
+        elif (
+            not follower
+            and previous_leader is not None
+            and name in EDGE_JOINTS
+            and abs(pos - previous_leader[name]) <= EDGE_STEP_COUNTS
+        ):
+            low -= LEADER_EDGE_COUNTS
+            high += LEADER_EDGE_COUNTS
         low = max(0, low)
         high = min(bus.resolution(bus.motors[name].model) - 1, high)
         if not low <= pos <= high:
@@ -165,6 +185,7 @@ def _positions(
     torque: int,
     trace: dict[str, object] | None = None,
     startup_log: MotionLog | None = None,
+    previous_leader: dict[str, int] | None = None,
 ) -> dict[str, int]:
     role = "从臂" if follower else "主臂"
     read_status(bus, role, trace if follower else None)
@@ -175,7 +196,7 @@ def _positions(
     for name, value in states.items():
         if value != torque:
             raise ValueError(f"{role} {joint_label(name)} 的 Torque_Enable 为 {value}，预期 {torque}")
-    return _position_feedback(bus, follower=follower, trace=trace)
+    return _position_feedback(bus, follower=follower, trace=trace, previous_leader=previous_leader)
 
 
 def _units(bus: SerialMotorsBus, raw: dict[str, int]) -> dict[str, float]:
@@ -204,6 +225,78 @@ def _step_counts(bus: SerialMotorsBus, caps: float | dict[str, float] | None) ->
         # 向下取整，防止取整后实际发出的增量超出设置。
         steps[name] = math.floor(cap * scale)
     return steps
+
+
+def _target_counts(bus: SerialMotorsBus, desired: dict[str, float]) -> dict[str, int]:
+    converted = bus._unnormalize({m.id: desired[n] for n, m in bus.motors.items()})
+    return {n: converted[m.id] for n, m in bus.motors.items()}
+
+
+class _TeleopLimits:
+    """仅供手动跟随使用。短暂越界时冻结该轴，不把端点外的请求送入执行器。"""
+
+    def __init__(self) -> None:
+        self.since: dict[str, float] = {}
+
+    def request(
+        self,
+        leader: SerialMotorsBus,
+        follower: SerialMotorsBus,
+        source: dict[str, int],
+        previous_source: dict[str, int] | None,
+        previous: dict[str, int],
+        current: dict[str, int],
+        trace: dict[str, object],
+    ) -> dict[str, float]:
+        desired = _units(leader, source)
+        trace.update(leader=desired, action_requested=[desired[n] for n in JOINTS])
+        if previous_source is None:
+            return desired  # 首帧仍走执行器严格预检
+        requested = _target_counts(follower, desired)
+        now = time.monotonic()
+        held: dict[str, int] = {}
+        for name in EDGE_JOINTS:
+            src, dst = leader.calibration[name], follower.calibration[name]
+            pos, target = source[name], requested[name]
+            # 正值为距最近端点的余量，负值为超出量。
+            read_margin = min(pos - src.range_min, src.range_max - pos)
+            target_margin = min(target - dst.range_min, dst.range_max - target)
+            clearance = min(read_margin, target_margin)
+            if clearance >= 0 and name not in self.since:
+                continue
+
+            label = joint_label(name)
+            trace["requested_raw"] = requested
+            if (
+                target_margin < -TARGET_EDGE_COUNTS
+                or read_margin < -LEADER_EDGE_COUNTS
+                or abs(pos - previous_source[name]) > EDGE_STEP_COUNTS
+                or abs(previous[name] - current[name]) > EDGE_LAG_COUNTS
+                or abs(previous[name] - target) > EDGE_STEP_COUNTS + TARGET_EDGE_COUNTS
+            ):
+                raise ValueError(f"{label} 目标 {target}，端点偏差过大或读数跳变，停止跟随")
+            if clearance >= EDGE_RELEASE_COUNTS:
+                del self.since[name]
+                continue
+            if name not in self.since:
+                self.since[name] = now
+                print(f"{label} 短暂越界，暂用上次目标，请将主臂退回范围内。", flush=True)
+            if now - self.since[name] >= EDGE_TIMEOUT_S:
+                raise ValueError(f"{label} 持续越界，停止跟随")
+            held[name] = previous[name]
+
+        if not held:
+            return desired
+        trace["boundary_held_raw"] = held
+        bounded = desired.copy()
+        last = _units(follower, previous)
+        for name in held:
+            bounded[name] = last[name]
+        # LeRobot 角度转刻度使用 int 截断。禁止浮点往返误差使保持目标在多帧中漂移。
+        checked = _target_counts(follower, bounded)
+        if any(checked[n] != value for n, value in held.items()):
+            raise ValueError("端点保持目标换算不一致，停止跟随")
+        return bounded
 
 
 def _targets(
@@ -245,8 +338,7 @@ def convert_action(
         actual["gripper"] = (pos - grip.range_min) * 100 / (grip.range_max - grip.range_min)
         if display:
             print(f"从臂 J6 反馈 {pos} 在端点容差内，指令仍限制在 {grip.range_min}–{grip.range_max}。")
-    converted = follower._unnormalize({m.id: desired[n] for n, m in follower.motors.items()})
-    targets = {n: converted[m.id] for n, m in follower.motors.items()}
+    targets = _target_counts(follower, desired)
     if trace is not None:
         trace.update(follower=actual, target_raw=targets)
     errors = []
@@ -545,17 +637,23 @@ def _follow(
     current, _ = _preflight(leader, follower, display=False, startup_log=log)
     with _holding(follower, current, steps, teleop=True, log=log) as previous:
         arm = Executor(follower, previous, steps if clip else None, "teleoperate", log)
+        limits = _TeleopLimits()
+        previous_source: dict[str, int] | None = None
         if log is not None:
             log.event("following", hold_raw=previous)
         print("从臂已原位上力，开始跟随。Ctrl+C 停止并卸力。", flush=True)
         while True:
             start = time.monotonic()
             with arm.cycle(start) as trace:
-                source = _positions(leader, follower=False, torque=0, trace=trace)
+                source = _positions(
+                    leader, follower=False, torque=0, trace=trace, previous_leader=previous_source
+                )
                 obs = arm.get_observation(start, trace)
-                desired = _units(leader, source)
-                trace["leader"] = desired
+                desired = limits.request(
+                    leader, follower, source, previous_source, arm.previous, obs.positions, trace
+                )
                 arm.send_action(desired, obs, start, trace)
+                previous_source = source
             time.sleep(max(0.0, 1 / fps - (time.monotonic() - start)))
 
 
