@@ -1,0 +1,4 @@
+MuJoCo WASM, Google DeepMind, Apache-2.0 https://github.com/google-deepmind/mujoco
+Three.js and addons, MIT, see THREE-LICENSE.txt
+SO101 by TheRobotStudio and contributors, Apache-2.0 https://github.com/TheRobotStudio/SO-ARM100
+Revision 141aea7bcac2744d92998e30268c413202a56f96. Model adapted to simplified dual-arm MJCF with modified colors, inertias, joint ranges and position control.
