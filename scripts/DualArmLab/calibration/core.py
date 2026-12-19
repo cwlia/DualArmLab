@@ -216,12 +216,21 @@ def pixel_to_base(
 
 
 def validate_rows(
-    rows: list[dict[str, str]], setup: dict[str, Any], intrinsics: dict[str, Any], extrinsics: dict[str, Any]
+    rows: list[dict[str, str]],
+    setup: dict[str, Any],
+    intrinsics: dict[str, Any],
+    extrinsics: dict[str, Any],
+    *,
+    block_only: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """整轮验收仍要求两个高度。空爪悬停可单独核对方块顶面，不产生框沿验收结果。"""
+    surfaces = ("block_top",) if block_only else SURFACES
     result: list[dict[str, Any]] = []
     seen = set()
     references = np.asarray(extrinsics["reference_points_base_mm"], float)
     for row in rows:
+        if block_only and row["surface"] == "box_rim":
+            continue
         if not row["point_id"].strip() or row["region"] not in REGIONS:
             raise ValueError("Require a point ID and a documented validation region")
         if not row["measurement_source"].strip():
@@ -259,10 +268,10 @@ def validate_rows(
             }
         )
     hulls = {}
-    for surface in SURFACES:
+    for surface in surfaces:
         selected = [row for row in result if row["surface"] == surface]
         if not REGIONS.issubset({row["region"] for row in selected}):
-            raise ValueError("Validate center and all four surrounding regions for both heights")
+            raise ValueError(f"Validate center and all four surrounding regions for {surface}")
         corners = np.array(
             [[row["true_x_mm"], row["true_y_mm"]] for row in selected if row["region"] != "center"],
             np.float32,
@@ -290,7 +299,7 @@ def validate_rows(
         "xy_statistics_mm": error_statistics([r["error_xy_mm"] for r in result]),
         "xy_by_surface_mm": {
             surface: error_statistics([r["error_xy_mm"] for r in result if r["surface"] == surface])
-            for surface in SURFACES
+            for surface in surfaces
         },
         "point_count": len(result),
     }

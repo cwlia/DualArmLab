@@ -212,6 +212,20 @@ def test_held_out_validation_both_surfaces() -> None:
         core.validate_rows(rows[:-1], setup, intr, ext)
 
 
+def test_hover_validation_is_scoped_to_cube_top() -> None:
+    rows, setup, intr, ext = validation_fixture()
+    top = [row for row in rows if row["surface"] == "block_top"]
+    _, report = core.validate_rows(rows, setup, intr, ext, block_only=True)
+    assert report["passed"] and report["point_count"] == 5
+    assert set(report["validated_hulls_base_xy_mm"]) == {"block_top"}
+    with pytest.raises(ValueError, match="four surrounding"):
+        core.validate_rows(top, setup, intr, ext)
+    with pytest.raises(ValueError, match="four surrounding"):
+        core.validate_rows(top[:-1], setup, intr, ext, block_only=True)
+    top[0]["true_x_mm"] += 8
+    assert not core.validate_rows(top, setup, intr, ext, block_only=True)[1]["passed"]
+
+
 def test_validation_fails_true_position_error() -> None:
     rows, setup, intr, ext = validation_fixture()
     rows[0]["true_x_mm"] += 8

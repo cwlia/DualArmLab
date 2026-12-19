@@ -40,7 +40,7 @@ GRIP_FEEDBACK_MARGIN = 12
 MAX_FPS = 60
 MAX_SAMPLE_AGE_S = 0.2
 ALIGN_TIMEOUT_S = 45
-# 仅限遥操写入原位目标后出现混合力矩的瞬间。复读期间不重发目标或上力命令。
+# 遥操和单程试停只在首次写入原位目标后复读混合力矩。期间不重发目标或上力命令。
 TORQUE_RECHECKS = 2
 TORQUE_RECHECK_INTERVAL_S = 0.010
 TORQUE_RECHECK_TIMEOUT_S = 0.050
@@ -432,6 +432,7 @@ def _hold_torque(
     *,
     teleop: bool,
     log: MotionLog | None,
+    trial: bool = False,
 ) -> int:
     """只在刚写入保持目标时容许短暂的混合读数。返回经再次核实的全 0 或全 1。"""
     deadline: float | None = None
@@ -447,7 +448,7 @@ def _hold_torque(
             stage = f"复读 {attempt}" if attempt else "写入后"
             log.event("startup_torque", stage=stage, torque=states)
         if torque is None:
-            if not teleop:
+            if not (teleop or trial):
                 raise RuntimeError(f"写入保持目标后从臂仅部分关节上力，{joint_values(states)}")
             # 混合时只放宽本次力矩一致性检查。故障、模式或姿态异常必须立即退出。
             read_status(follower, "从臂")
@@ -463,6 +464,8 @@ def _hold_torque(
         if deadline is not None and time.monotonic() >= deadline:
             break
         if torque is not None:
+            if trial and attempt and torque != 1:
+                raise RuntimeError("试停复读后未全部上力，取消运动")
             return torque
         if attempt >= TORQUE_RECHECKS:
             off = "、".join(joint_label(name) for name, value in states.items() if not value)
@@ -483,6 +486,7 @@ def _holding(
     steps: dict[str, int],
     *,
     teleop: bool = False,
+    trial: bool = False,
     log: MotionLog | None = None,
 ) -> Iterator[dict[str, int]]:
     # 写入目标本身就可能使舵机上力。首次写入、回读和跟随都必须在清理范围内。
@@ -497,7 +501,7 @@ def _holding(
             cleanup.callback(signal.signal, sig, signal.signal(sig, _interrupt))
         try:
             _write_goals(follower, hold)
-            torque = _hold_torque(follower, hold, steps, teleop=teleop, log=log)
+            torque = _hold_torque(follower, hold, steps, teleop=teleop, log=log, trial=trial)
             if torque == 0:
                 follower.enable_torque()
             final = torque_state(follower)

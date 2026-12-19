@@ -48,6 +48,7 @@ pytestmark = [pytest.mark.dataset, pytest.mark.hardware]
         (so101, "probe"),
         (so101, "calibrate"),
         (so101, "preflight"),
+        (so101, "hover"),
         (so101, "pose"),
         (so101, "fk-check"),
         (so101, "wrist-capture"),
@@ -82,6 +83,40 @@ def test_cli_help_before_config(
     assert stopped.value.code == 0
     config.assert_not_called()
     assert f"python scripts/DualArmLab/{script} {command}" in capsys.readouterr().out
+
+
+def test_hover_cli_starts_new_session_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    run = Mock(return_value=SimpleNamespace(returncode=0))
+    monkeypatch.setattr(so101.subprocess, "run", run)
+    module = [so101.sys.executable, "-m", "scripts.DualArmLab.hover_trial", "--resample"]
+    so101.main(["hover"])
+    assert run.call_args.args[0] == [*module, "1.5", "--round", "1"]
+    so101.main(["hover", "--speed", "1", "--execute"])
+    assert run.call_args.args[0] == [*module, "1.0", "--round", "1", "--execute"]
+    for invalid in ("2", "nan", "-1"):
+        with pytest.raises(SystemExit):
+            so101.main(["hover", "--speed", invalid])
+    assert run.call_count == 2
+
+
+def test_hover_named_start_and_start_only(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    run = Mock(return_value=SimpleNamespace(returncode=0))
+    monkeypatch.setattr(so101.subprocess, "run", run)
+    file = str(tmp_path / "new.jsonl")
+    so101.main(["hover", "--save-start", file])
+    assert run.call_args.args[0][-2:] == ["--save-start", file]
+    so101.main(["hover", "--start-only", "--start", file, "--execute"])
+    assert run.call_args.args[0][-4:] == ["--start-only", "--start", file, "--execute"]
+    so101.main(["hover", "--return-to-start", "--start", file, "--execute"])
+    assert run.call_args.args[0][-4:] == ["--return-to-start", "--start", file, "--execute"]
+    so101.main(["hover", "--return-to-start"])
+    assert run.call_args.args[0][-1] == "--return-to-start"
+    with pytest.raises(SystemExit):
+        so101.main(["hover", "--start-only", "--return-to-start"])
+    for args in (["--execute"], ["--start-only"], ["--return-to-start"], ["--start", file]):
+        with pytest.raises(SystemExit):
+            so101.main(["hover", "--save-start", file, *args])
+    assert run.call_count == 4
 
 
 def test_wrist_cli_routes_to_visual_module(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

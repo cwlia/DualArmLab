@@ -137,6 +137,40 @@ class FollowerFK:
             "tool_offset_id": None,
         }
 
+    def j3_candidate(self, row: Row, offset_deg: float) -> Row:
+        """从原始反馈另算候选 FK。两套角度均须合规，绝不改写实测行或复用其 TCP。"""
+        offset = float(numbers(offset_deg, (), "J3 候选偏差"))
+        if "j3_candidate" in row or row.get("model_sha256") != self.model_sha256:
+            raise ValueError("需要相同 URDF 的原始位姿，不能重复补偿")
+        state = numbers(row["state"], (6,), "原始反馈")
+        original = self.compute(state)
+        if not np.allclose(
+            transform(row["T_base_tool"], "原始 T_base_tool"), original["T_base_tool"], atol=1e-8, rtol=0
+        ):
+            raise ValueError("原始反馈与 FK 复算不一致")
+        # 已采手眼配对须核对完整静止窗口，不能只看最接近图像的一帧。
+        window = np.asarray(row.get("window_state", [state]), dtype=float)
+        if window.ndim != 2 or not len(window) or window.shape[1] != 6 or not np.isfinite(window).all():
+            raise ValueError("无效的静止窗口")
+        low, high = np.array([self.limits[name] for name in ARM_JOINTS]).T
+        if (
+            row["outside_model"]
+            or original["outside_model"]
+            or np.any((window[:, :5] < low) | (window[:, :5] > high))
+        ):
+            raise ValueError("原始反馈超出模型范围")
+        state[2] += offset
+        j3 = window[:, 2] + offset
+        if not low[2] <= state[2] <= high[2] or np.any((j3 < low[2]) | (j3 > high[2])):
+            raise ValueError("J3 候选角度超出模型范围")
+        return {
+            "status": "diagnostic_only",
+            "allowed_for_motion": False,
+            "j3_offset_deg": offset,
+            "model_state": state.tolist(),
+            "T_base_tool": self.compute(state)["T_base_tool"],
+        }
+
 
 @contextmanager
 def read_follower(fk: FollowerFK, *, manual: bool = False) -> Iterator[Callable[[], Row]]:
@@ -360,6 +394,11 @@ def _show(row: Row, as_json: bool) -> None:
         parts.append("超出模型范围 " + ", ".join(row["outside_model"]))
     if row["tool_offset_id"]:
         parts.append(f"偏移编号 {row['tool_offset_id']}")
+    if "j3_candidate" in row:
+        alt = row["j3_candidate"]
+        xyz = np.asarray(alt["T_base_tool"])[:3, 3] * 1000
+        parts.append(f"J3 反馈 {row['state'][2]:+.2f}° → 候选 {alt['model_state'][2]:+.2f}°")
+        parts.append("候选工具 XYZ (mm) " + " ".join(f"{v:.3f}" for v in xyz))
     print("  |  ".join(parts), flush=True)
 
 
@@ -389,6 +428,9 @@ def run(args: argparse.Namespace) -> None:
             print(f"已保存 {path}", file=sys.stderr)
         return
 
+    j3_offset = getattr(args, "j3_offset_deg", None)
+    if j3_offset is not None and (not math.isfinite(j3_offset) or args.tcp):
+        raise ValueError("J3 候选偏差须为有限值，不能与原模型的 --tcp 同用")
     offset = read_yaml(args.tcp) if args.tcp else None
     if (
         offset is not None
@@ -399,6 +441,8 @@ def run(args: argparse.Namespace) -> None:
         raise ValueError("离线偏移不能用于实机，请显式提供 --state 或使用实测偏移")
 
     def show(row: Row) -> None:
+        if j3_offset is not None:
+            row = {**row, "j3_candidate": fk.j3_candidate(row, j3_offset)}
         _show(apply_offset(row, offset) if offset is not None else row, args.json)
 
     if args.state is not None:

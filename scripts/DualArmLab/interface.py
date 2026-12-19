@@ -22,6 +22,8 @@ else:
 CONFIG_DIR = Path(__file__).resolve().parents[2] / "configs" / "DualArmLab"
 SO101_CONFIG = CONFIG_DIR / "so101.yaml"
 FPS = 30
+# 单程悬停相对最近实测速度的倍率，对应规划上限（度/秒、毫米/秒）。
+HOVER_TRIAL_SPEEDS = {1.0: (20.0, 50.0), 1.5: (30.0, 75.0)}
 IMAGE_SHAPE = (480, 640, 3)
 VIEWS = ("top", "wrist")
 IMAGE_KEYS = tuple(f"observation.images.{name}" for name in VIEWS)

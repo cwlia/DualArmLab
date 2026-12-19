@@ -8,6 +8,8 @@
 
 from __future__ import annotations
 
+import itertools
+import math
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -24,13 +26,13 @@ if TYPE_CHECKING:
 if TYPE_CHECKING or __package__:
     from . import teleop_guard as guard
     from .gripper import GripperController
-    from .interface import FPS
+    from .interface import FPS, HOVER_TRIAL_SPEEDS
     from .joints import JOINTS, joint_label
     from .motion_log import MotionLog
 else:
     import teleop_guard as guard
     from gripper import GripperController
-    from interface import FPS
+    from interface import FPS, HOVER_TRIAL_SPEEDS
     from joints import JOINTS, joint_label
     from motion_log import MotionLog
 
@@ -49,6 +51,41 @@ def _vector(values: dict[str, float]) -> list[float]:
     return [values[name] for name in JOINTS]
 
 
+TRIAL_LAG_DEG = 15.0
+
+
+@dataclass(frozen=True)
+class HoldTracking:
+    """单程试停单独限定目标与实测的距离，保留逐帧限速。"""
+
+    lag_raw: dict[str, int]
+    slew_raw: dict[str, int]
+
+    @classmethod
+    def for_trial(cls, bus: SerialMotorsBus, speed_deg_s: float) -> HoldTracking:
+        if not (0 < speed_deg_s <= HOVER_TRIAL_SPEEDS[1.0][0] or speed_deg_s == HOVER_TRIAL_SPEEDS[1.5][0]):
+            raise ValueError("试停轨迹速度超限")
+        scales = {n: guard._counts_per_unit(bus, n) for n in JOINTS if n != "gripper"}
+        return cls(
+            {n: math.floor(TRIAL_LAG_DEG * scale) for n, scale in scales.items()},
+            {n: math.ceil(speed_deg_s / FPS * scale) for n, scale in scales.items()},
+        )
+
+    def check(self, actual: dict[str, int], goal: dict[str, int], *, sent: bool) -> None:
+        for name, limit in self.lag_raw.items():
+            error = abs(actual[name] - goal[name])
+            if error > limit:
+                phase = "已下发目标" if sent else "待发目标"
+                raise RuntimeError(
+                    f"{joint_label(name)} {phase}距实测 {error} 刻度，超过 {TRIAL_LAG_DEG:g}° 上限，停止运动"
+                )
+
+    def check_step(self, previous: dict[str, int], goal: dict[str, int], steps: dict[str, int]) -> None:
+        for name, delta in self.slew_raw.items():
+            if abs(goal[name] - previous[name]) > min(delta, steps[name]):
+                raise RuntimeError(f"{joint_label(name)} 试停指令跳变过大")
+
+
 class Executor:
     def __init__(
         self,
@@ -57,6 +94,8 @@ class Executor:
         steps: dict[str, int] | None,
         source: Literal["teleoperate", "replay", "rollout"],
         log: MotionLog | None,
+        *,
+        tracking: HoldTracking | None = None,
     ) -> None:
         if source != "teleoperate" and not steps:
             raise ValueError("回放和自主执行必须提供六轴限步")
@@ -65,6 +104,7 @@ class Executor:
         self.steps = steps
         self.source = source
         self.log = log
+        self.tracking = tracking
         self.first = True
         grip = bus.calibration["gripper"]
         self.controller = GripperController(grip.range_min, grip.range_max)
@@ -91,6 +131,9 @@ class Executor:
             trace["read_ms"] = round((finished - start) * 1000, 3)
         state = _vector(guard._units(self.bus, current))
         trace.update(state=state, t_obs_ns=time.perf_counter_ns())
+        if self.tracking is not None:
+            # 反馈在写入前读取，只能和上一帧已回读的目标比较。末帧保持也要检查。
+            self.tracking.check(current, self.previous, sent=True)
         return Observation(state, current, currents, loads)
 
     def send_action(
@@ -115,7 +158,14 @@ class Executor:
             j6_contact_raw=self.controller.contact_raw,
             j6_relief_raw=self.controller.relief_raw,
         )
-        goals = guard._limit_step(adjusted, current, previous, self.steps) if self.steps else adjusted
+        if self.tracking is not None and self.steps:
+            # J6 沿用原始开度调节和限步。其余轴不把允许的反馈滞后用作指令步幅。
+            self.tracking.check(current, adjusted, sent=False)
+            self.tracking.check_step(previous, adjusted, self.steps)
+            goals = adjusted.copy()
+            goals.update(guard._limit_step({"gripper": adjusted["gripper"]}, current, previous, self.steps))
+        else:
+            goals = guard._limit_step(adjusted, current, previous, self.steps) if self.steps else adjusted
         command = guard._units(self.bus, goals)
         trace.update(
             command_raw=goals,
@@ -135,14 +185,23 @@ class Executor:
         self.first = False
 
 
-def _check_sequence(bus: SerialMotorsBus, sequence: list[dict[str, float]], initial: dict[str, int]) -> None:
+def _check_sequence(
+    bus: SerialMotorsBus,
+    sequence: list[dict[str, float]],
+    initial: dict[str, int],
+    *,
+    tracking: HoldTracking | None = None,
+) -> None:
     """包括末帧在内，所有目标先经过从臂校准范围及 J5 跨界检查。"""
     if not sequence:
         raise ValueError("不能回放空示教")
     last = initial
     for i, action in enumerate(sequence):
         try:
-            last = guard.convert_action(bus, action, last, startup=i == 0)
+            target = guard.convert_action(bus, action, last, startup=i == 0)
+            if tracking is not None:
+                tracking.check_step(last, target, tracking.slew_raw)
+            last = target
         except ValueError as exc:
             raise ValueError(f"第 {i} 帧预检失败，{exc}") from exc
 
@@ -155,6 +214,9 @@ def run_automatic(
     policy: PolicyRequests | None = None,
     seconds: int | None = None,
     verify_goals: bool = False,
+    check_feedback: Callable[[int, Observation], None] | None = None,
+    hold_until: Callable[[], bool] | None = None,
+    trial_speed_deg_s: float | None = None,
 ) -> None:
     """只允许一个动作来源。真机按 60 Hz 上限读反馈，每两轮更新一次 30 Hz 请求。"""
     bus = follower.bus
@@ -163,13 +225,18 @@ def run_automatic(
         raise ValueError("回放和自主执行需要从臂角度制与六轴限步")
     if (actions is None) == (policy is None):
         raise ValueError("必须只选择一个动作来源")
+    if hold_until is not None and (policy is not None or not verify_goals or check_feedback is None):
+        raise ValueError("末帧保持需要固定轨迹、反馈监测和目标回读")
+    if trial_speed_deg_s is not None and hold_until is None:
+        raise ValueError("试停跟随容差仅限单程保持")
+    tracking = HoldTracking.for_trial(bus, trial_speed_deg_s) if trial_speed_deg_s is not None else None
     guard._check_calibration(bus, "从臂")
     steps = guard._step_counts(bus, caps)
     initial = guard._positions(bus, follower=True, torque=0)
     # 相对点动由最新原位生成，普通回放仍读取固定的绝对目标。
     sequence = actions(initial.copy()) if callable(actions) else actions or []
     if actions is not None:
-        _check_sequence(bus, sequence, initial)
+        _check_sequence(bus, sequence, initial, tracking=tracking)
         count = len(sequence)
     elif type(seconds) is int and seconds > 0:
         count = seconds * FPS
@@ -195,22 +262,29 @@ def run_automatic(
     source: Literal["rollout", "replay"] = "rollout" if policy is not None else "replay"
     ticks_per_action = guard.MAX_FPS // FPS
     log.event("alignment", fps_cap=guard.MAX_FPS, action_fps=FPS, step_raw=steps, planned_steps=count)
+    if tracking is not None:
+        log.event(
+            "trial_tracking", lag_deg=TRIAL_LAG_DEG, lag_raw=tracking.lag_raw, slew_raw=tracking.slew_raw
+        )
     if callable(actions):
         # 日志和预检耗时不定。首次写入本身可能上力，最后一次读数同时作为保持和点动起点。
         start = time.monotonic()
         current = guard._positions(bus, follower=True, torque=0)
         if current != initial:
             sequence = actions(current.copy())
-            _check_sequence(bus, sequence, current)
+            _check_sequence(bus, sequence, current, tracking=tracking)
             count = len(sequence)
         guard._fresh(start)
-    with guard._holding(bus, current, steps, log=log) as hold:
-        arm = Executor(bus, hold, steps, source, log)
+    with guard._holding(bus, current, steps, trial=tracking is not None, log=log) as hold:
+        arm = Executor(bus, hold, steps, source, log, tracking=tracking)
         log.event("following", hold_raw=hold)
         print(f"开始 {source}。Ctrl+C 停止并卸力。", flush=True)
         previous = time.monotonic()
         deadline = previous + count / FPS if policy is not None else None
-        for tick in range(count * ticks_per_action):
+        for tick in itertools.count():
+            holding = tick >= count * ticks_per_action
+            if holding and (hold_until is None or hold_until()):
+                break
             now = time.monotonic()
             if deadline is not None and now >= deadline:
                 break
@@ -218,17 +292,24 @@ def run_automatic(
             previous = now
             with arm.cycle(now) as trace:
                 obs = arm.get_observation(now, trace)
-                index = tick // ticks_per_action
+                index = min(tick // ticks_per_action, count - 1)
                 trace["action_index"] = index
-                if policy is not None:
+                if check_feedback is not None:
+                    # 逐帧检查实际读数。异常时当前帧不再发指令，由保持上下文负责卸力。
+                    check_feedback(index, obs)
+                if holding:
+                    # 位置模式保持末帧。继续检查反馈和目标寄存器，不再下发新动作。
+                    trace.update(phase="holding", command_raw=arm.previous, write_attempted=False)
+                elif policy is not None:
                     request = policy.current(obs.state, trace, update=tick % ticks_per_action == 0)
                 else:
                     request = sequence[index]
                 if deadline is not None and time.monotonic() >= deadline:
                     break
-                arm.send_action(request, obs, now, trace)
+                if not holding:
+                    arm.send_action(request, obs, now, trace)
                 if verify_goals:
-                    # Sync Write 没有应答。仅诊断点动逐帧回读，回读失败立即退出保持上下文。
+                    # Sync Write 没有应答。点动与悬停逐帧回读，失败立即退出保持上下文。
                     trace["goal_verified"] = False
                     confirmed = guard._read(bus, "Goal_Position")
                     trace["goal_readback_raw"] = confirmed
@@ -237,7 +318,7 @@ def run_automatic(
                         if confirmed[name] != expected:
                             raise RuntimeError(
                                 f"{joint_label(name)} 目标寄存器回读不一致，"
-                                f"下发 {expected}，回读 {confirmed[name]}，停止点动"
+                                f"下发 {expected}，回读 {confirmed[name]}，停止运动"
                             )
                     trace["goal_verified"] = True
             # 延迟时绝不补发一串过期动作。
