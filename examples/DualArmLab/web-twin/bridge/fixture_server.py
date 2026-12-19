@@ -1,6 +1,7 @@
 """Use the original encoder and confirmation with an inert callback and synthetic frames."""
 
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -43,7 +44,7 @@ def fixture(root: Path) -> None:
 
 if __name__ == "__main__":
     root = Path(sys.argv[1]).resolve()
-    assert root.parent == Path("/tmp") and root.name.startswith("bridge-test-")
+    assert root.parent == Path(tempfile.gettempdir()).resolve() and root.name.startswith("bridge-test-")
     if sys.argv[2:] == ["--fixture"]:
         fixture(root)
     else:

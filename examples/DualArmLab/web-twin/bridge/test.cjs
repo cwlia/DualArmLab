@@ -1,10 +1,12 @@
 const { chromium } = require('playwright')
 const { spawn } = require('node:child_process')
 const fs = require('node:fs')
+const { tmpdir } = require('node:os')
+const { join } = require('node:path')
 const { once } = require('node:events')
 const assert = require('node:assert/strict')
 ;(async () => {
-  const root = fs.mkdtempSync('/tmp/bridge-test-')
+  const root = fs.mkdtempSync(join(tmpdir(), 'bridge-test-'))
   const server = spawn('python', ['-B', __dirname + '/fixture_server.py', root], {
     stdio: ['ignore', 'pipe', 'inherit'],
   })

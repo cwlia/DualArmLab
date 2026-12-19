@@ -23,11 +23,19 @@ NAME = "DualArmLab 双臂数字孪生 v__VERSION__"
 progress = None
 
 
+def tool(name: str) -> str:
+    """Resolve a desktop utility and report missing dependencies."""
+    path = shutil.which(name)
+    if not path:
+        raise FileNotFoundError(f"缺少桌面工具 {name}")
+    return str(Path(path).absolute())
+
+
 def dialog(kind, msg):
     """Show a Zenity message and return the confirmation status."""
     return (
         subprocess.run(
-            ["zenity", "--" + kind, "--no-markup", "--width=490", "--title=" + NAME, "--text=" + msg]
+            [tool("zenity"), "--" + kind, "--no-markup", "--width=490", "--title=" + NAME, "--text=" + msg]
         ).returncode
         == 0
     )
@@ -39,7 +47,7 @@ def step(msg):
     if progress is None:
         progress = subprocess.Popen(
             [
-                "zenity",
+                tool("zenity"),
                 "--progress",
                 "--pulsate",
                 "--no-cancel",
@@ -148,9 +156,10 @@ def launch():
     """Replace this process with the installed desktop bridge."""
     app = DEST / "app"
     python = Path((DEST / "python.txt").read_text())
-    if not python.exists():
+    if not python.is_absolute() or not python.is_file() or not os.access(python, os.X_OK):
         raise RuntimeError("采集环境已移动，请重新安装。")
     os.chdir(app)
+    # Preserve the launcher PID and forward signals directly to the bridge, without a shell.
     os.execve(str(python), [str(python), str(app / WEB / "bridge/bridge.py")], environment(app))
 
 
@@ -194,7 +203,13 @@ def install():
             raise
     shutil.copyfile(__file__, DEST / "run.py")
     (DEST / "python.txt").write_text(str(python))
-    desktop = Path(subprocess.check_output(["xdg-user-dir", "DESKTOP"], text=True).strip())
+    # Some xdg-user-dir shell scripts split XDG_CONFIG_HOME at spaces.
+    try:
+        from gi.repository import GLib
+    except ImportError:
+        desktop = Path(subprocess.check_output([tool("xdg-user-dir"), "DESKTOP"], text=True).strip())
+    else:
+        desktop = Path(GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_DESKTOP) or HOME / "Desktop")
     if not desktop.is_absolute():
         desktop = HOME / "Desktop"
     launcher = (
@@ -211,8 +226,8 @@ def install():
         entry = directory / "DualArmLab-Capture-v__VERSION__.desktop"
         entry.write_text(launcher)
         entry.chmod(0o755)
-        if directory == desktop:
-            subprocess.run(["gio", "set", entry, "metadata::trusted", "true"], check=False)
+        if directory == desktop and shutil.which("gio"):
+            subprocess.run([tool("gio"), "set", entry, "metadata::trusted", "true"], check=False)
     close_progress()
     dialog(
         "info",

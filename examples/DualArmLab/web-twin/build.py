@@ -109,7 +109,7 @@ payload = json.dumps(
 )
 subprocess.run(
     [
-        "node_modules/.bin/esbuild",
+        str(Path("node_modules/.bin/esbuild").absolute()),
         "app.js",
         "--format=esm",
         "--bundle",

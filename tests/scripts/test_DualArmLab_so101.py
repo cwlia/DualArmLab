@@ -494,7 +494,7 @@ def test_teleop_j2_endpoint_recovery(
         teleop_guard.run_pair(*pair, 60, move=True, log=log)
     (log_file,) = tmp_path.glob("*.jsonl")
     rows = [json.loads(line) for line in log_file.read_text().splitlines()]
-    first, edge, jitter, resumed = [row for row in rows if row["event"] == "frame"]
+    first, edge, jitter, resumed = (row for row in rows if row["event"] == "frame")
     assert first["command_raw"]["J2"] == held
     assert edge["leader_raw"]["J2"] == 815
     assert edge["action_requested"][1] == pytest.approx(-105.0989)
