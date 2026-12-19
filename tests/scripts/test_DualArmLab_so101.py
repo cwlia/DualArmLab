@@ -537,6 +537,87 @@ def test_leader_endpoint_tolerance_only_during_tracking(
     follower.bus.disable_torque.assert_called_once()
 
 
+@pytest.mark.parametrize("lag", [20, 28])
+def test_endpoint_step_intersection(pair: tuple, monkeypatch: pytest.MonkeyPatch, lag: int) -> None:
+    """Keep J2 at 2900 or reject the whole frame if the 2-degree cap would move it."""
+    leader, follower = pair
+    bus = follower.bus
+    name = "shoulder_lift"
+    bus.calibration[name].range_min, bus.calibration[name].range_max = 1100, 2900
+    for arm in pair:
+        arm.bus.registers["Present_Position"][name] = 2900
+
+    def advance(delay: float) -> None:
+        if bus.sync_write.call_count > 2:
+            if lag == 28:
+                pytest.fail(f"limit changed held position to {bus.sync_write.call_args.args[1][name]}")
+            raise KeyboardInterrupt
+        leader.bus.registers["Present_Position"].update(shoulder_lift=2905, shoulder_pan=2005)
+        bus.registers["Present_Position"][name] = 2900 - lag
+
+    monkeypatch.setattr(teleop_guard.time, "sleep", advance)
+    expected = pytest.raises(ValueError, match="J2.*限步") if lag == 28 else pytest.raises(KeyboardInterrupt)
+    with expected:
+        teleop_guard.run_pair(*pair, 60, move=True)
+    assert bus.sync_write.call_count == (2 if lag == 28 else 3)
+    assert all(call.args[1][name] == 2900 for call in bus.sync_write.call_args_list)
+    bus.disable_torque.assert_called_once()
+    assert not any(bus.registers["Torque_Enable"].values())
+
+
+@pytest.mark.parametrize("delay_at", ["sleep", "read", "write", "retreat"])
+def test_endpoint_deadline(pair: tuple, monkeypatch: pytest.MonkeyPatch, delay_at: str) -> None:
+    """Expire at 250 ms even at 1 Hz, on late recovery and after a slow control cycle."""
+    leader, follower = pair
+    bus = follower.bus
+    pos = leader.bus.registers["Present_Position"]
+    pos["shoulder_pan"] = bus.registers["Present_Position"]["shoulder_pan"] = 3000
+    now = 0.0
+    first_edge = None
+
+    def advance(delay: float) -> None:
+        nonlocal now, first_edge
+        if bus.sync_write.call_count == 2:
+            now += delay
+            first_edge = now
+            pos["shoulder_pan"] = 3001
+        elif bus.sync_write.call_count == 3:
+            now += delay if delay_at == "sleep" else 0.15
+            if delay_at == "retreat":
+                now += 0.12
+                pos["shoulder_pan"] = 2998
+        else:
+            pytest.fail("a command was sent after the hold expired")
+
+    original = executor.Executor.get_observation
+
+    def observe(self, start, trace):
+        nonlocal now
+        result = original(self, start, trace)
+        if bus.sync_write.call_count == 3 and delay_at == "read":
+            now += 0.12
+        return result
+
+    command = executor.GripperController.command
+
+    def adjust(self, **kwargs):
+        nonlocal now
+        if bus.sync_write.call_count == 3 and delay_at == "write":
+            now += 0.12
+        return command(self, **kwargs)
+
+    monkeypatch.setattr(executor.Executor, "get_observation", observe)
+    monkeypatch.setattr(executor.GripperController, "command", adjust)
+    monkeypatch.setattr(teleop_guard, "time", SimpleNamespace(monotonic=lambda: now, sleep=advance))
+    with pytest.raises(ValueError, match="J1 持续越界"):
+        teleop_guard.run_pair(*pair, 1 if delay_at == "sleep" else 60, move=True)
+    assert bus.sync_write.call_count == 3
+    if delay_at == "sleep":
+        assert now - first_edge == pytest.approx(0.25)
+    bus.disable_torque.assert_called_once()
+    assert not any(bus.registers["Torque_Enable"].values())
+
+
 def test_endpoint_jitter_does_not_restart_timer(pair: tuple, monkeypatch: pytest.MonkeyPatch) -> None:
     leader, follower = pair
     for arm in pair:
@@ -1144,6 +1225,7 @@ def test_teleop_j4_uses_calibrated_range(
     assert not rejected["write_ok"] and "command_raw" not in rejected
     assert "J4 实际位置 3147 超出 803–3146" in last["reason"]
     assert last["frames"] == 3 and last["dropped"] == 0
+    assert last["torque_release_verified"] is True
     assert pair[1].bus.sync_write.call_count == 3
     pair[1].bus.disable_torque.assert_called_once()
 
@@ -1730,6 +1812,32 @@ def test_cleanup_on_first_packet_failure(pair: tuple, fault: str) -> None:
     bus.disable_torque.assert_called_once()
     assert not any(bus.registers["Torque_Enable"].values())
     bus.disconnect.assert_called_once_with(disable_torque=False)
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_interrupted_release_log(pair: tuple, tmp_path: Path, failed: bool) -> None:
+    """A missing torque acknowledgement must not be logged as successful cleanup."""
+    bus = pair[1].bus
+    steps = teleop_guard._step_counts(bus, pair[1].config.max_relative_target)
+    expected = (
+        pytest.raises(RuntimeError, match="无法确认从臂已卸力")
+        if failed
+        else pytest.raises(KeyboardInterrupt)
+    )
+    with (
+        expected,
+        motion_log.MotionLog(directory=tmp_path).session() as log,
+        teleop_guard._holding(bus, bus.registers["Present_Position"], steps, teleop=True, log=log),
+    ):
+        bus.sync_read.reset_mock()
+        if failed:
+            bus.sync_read.side_effect = OSError("torque unreadable")
+        raise KeyboardInterrupt
+    (path,) = tmp_path.glob("*.jsonl")
+    last = json.loads(path.read_text().splitlines()[-1])
+    assert last["event"] == "stop" and last["torque_release_verified"] is not failed
+    bus.disable_torque.assert_called_once()
+    assert [call.args[0] for call in bus.sync_read.call_args_list] == ["Torque_Enable", "Torque_Enable"]
 
 
 def test_fallback_on_release_error(pair: tuple) -> None:

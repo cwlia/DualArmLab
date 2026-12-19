@@ -238,6 +238,27 @@ class _TeleopLimits:
     def __init__(self) -> None:
         self.since: dict[str, float] = {}
 
+    def check_deadline(self, now: float) -> None:
+        """Expired holds must fail before a late sample can clear them."""
+        for name, started in self.since.items():
+            if now >= started + EDGE_TIMEOUT_S:
+                raise ValueError(f"{joint_label(name)} 持续越界，停止跟随")
+
+    def validate_write(self, goals: dict[str, int], previous: dict[str, int]) -> None:
+        """Never let a later limiter move a frozen joint or revive an expired hold."""
+        if self.since:
+            self.check_deadline(time.monotonic())
+        for name in self.since:
+            if goals[name] != previous[name]:
+                raise ValueError(f"{joint_label(name)} 端点保持与逐帧限步冲突，停止跟随")
+
+    def wait(self, next_cycle: float) -> None:
+        """Never deliberately sleep past the earliest joint deadline."""
+        wake = min(self.since.values()) + EDGE_TIMEOUT_S if self.since else next_cycle
+        time.sleep(max(0.0, min(wake, next_cycle) - time.monotonic()))
+        if self.since:
+            self.check_deadline(time.monotonic())
+
     def request(
         self,
         leader: SerialMotorsBus,
@@ -247,6 +268,8 @@ class _TeleopLimits:
         previous: dict[str, int],
         current: dict[str, int],
         trace: dict[str, object],
+        *,
+        sample_start: float | None = None,
     ) -> dict[str, float]:
         desired = _units(leader, source)
         trace.update(leader=desired, action_requested=[desired[n] for n in JOINTS])
@@ -254,6 +277,7 @@ class _TeleopLimits:
             return desired  # 首帧仍走执行器严格预检
         requested = _target_counts(follower, desired)
         now = time.monotonic()
+        self.check_deadline(now)
         held: dict[str, int] = {}
         for name in EDGE_JOINTS:
             src, dst = leader.calibration[name], follower.calibration[name]
@@ -279,10 +303,8 @@ class _TeleopLimits:
                 del self.since[name]
                 continue
             if name not in self.since:
-                self.since[name] = now
+                self.since[name] = now if sample_start is None else sample_start
                 print(f"{label} 短暂越界，暂用上次目标，请将主臂退回范围内。", flush=True)
-            if now - self.since[name] >= EDGE_TIMEOUT_S:
-                raise ValueError(f"{label} 持续越界，停止跟随")
             held[name] = previous[name]
 
         if not held:
@@ -599,7 +621,13 @@ def _holding(
                 raise RuntimeError(f"未能确认从臂全部关节已上力，{joint_values(final)}")
             yield hold
         finally:
-            release_torque(follower)
+            verified = False
+            try:
+                release_torque(follower)
+                verified = True
+            finally:
+                if log is not None:
+                    log.torque_release_verified = verified
             print("已核对从臂的六个关节均已卸力。", flush=True)
 
 
@@ -650,11 +678,18 @@ def _follow(
                 )
                 obs = arm.get_observation(start, trace)
                 desired = limits.request(
-                    leader, follower, source, previous_source, arm.previous, obs.positions, trace
+                    leader,
+                    follower,
+                    source,
+                    previous_source,
+                    arm.previous,
+                    obs.positions,
+                    trace,
+                    sample_start=start,
                 )
-                arm.send_action(desired, obs, start, trace)
+                arm.send_action(desired, obs, start, trace, limits=limits)
                 previous_source = source
-            time.sleep(max(0.0, 1 / fps - (time.monotonic() - start)))
+            limits.wait(start + 1 / fps)
 
 
 def run_pair(

@@ -94,7 +94,13 @@ class Executor:
         return Observation(state, current, currents, loads)
 
     def send_action(
-        self, desired: dict[str, float], obs: Observation, start: float, trace: dict[str, object]
+        self,
+        desired: dict[str, float],
+        obs: Observation,
+        start: float,
+        trace: dict[str, object],
+        *,
+        limits: guard._TeleopLimits | None = None,
     ) -> None:
         """反馈、J6 调节、限步、校准边界与写入集中在同一线程完成。"""
         current, previous = obs.positions, self.previous
@@ -124,6 +130,8 @@ class Executor:
         )
         write_start = time.monotonic()
         guard._fresh(start)
+        if limits is not None:
+            limits.validate_write(goals, previous)
         trace.update(write_attempted=True, t_write_ns=time.perf_counter_ns())
         guard._write_goals(self.bus, goals)
         trace.update(
