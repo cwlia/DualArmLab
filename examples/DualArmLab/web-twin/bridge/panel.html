@@ -93,10 +93,12 @@
     const cmd = 'python scripts/DualArmLab/so101.py video --teleop'
     let run = 0,
       active = false,
-      pending = false,
+      pending = null,
+      startId = null,
+      retryStop = false,
       serial = 0
     const guide = el('guide')
-    el('liveGuide').textContent = '实机采集模式显示实测反馈。采集期间不能切换模式，关闭网页不会停止遥操。'
+    el('liveGuide').textContent = '实机采集模式显示实测反馈。采集期间不能切换模式，请主动点停止，勿依赖关闭网页停机。'
     let locked = false
     function lockModes(lock) {
       if (lock && !el('load') && !document.body.classList.contains('sync')) el('live').click()
@@ -109,7 +111,7 @@
     }).observe(document.body, {attributes:true, attributeFilter:['class']})
     guide.insertAdjacentHTML(
       'beforeend',
-      '<p><b>开始采集</b>　运行原有联合采集命令。出现预览后，在本页确认启动真机遥操。确认前只录视频。</p><p><b>停止采集</b>　向本轮命令发送 Ctrl+C。等程序退出，查看原命令输出，核对卸力及文件保存情况。关闭页面不会停止命令，重新打开桌面入口可找回停止按钮。</p><p>原目录为 ~/dualarmlab-videos/ 和 ~/dualarmlab-logs/teleop/。</p>',
+      '<p><b>开始采集</b>　运行原有联合采集命令。出现预览后，在本页确认启动真机遥操。确认前只录视频。</p><p><b>停止采集</b>　向本轮命令发送 Ctrl+C。等程序退出，查看原命令输出，核对卸力及文件保存情况。连续 5 秒未收到采集页状态轮询会请求停止。退出后仍需核对卸力结果。</p><p>原目录为 ~/dualarmlab-videos/ 和 ~/dualarmlab-logs/teleop/。</p>',
     )
     // REVIEW_JS
     function show(s) {
@@ -142,7 +144,7 @@
         : s.waiting
           ? '双摄已就绪。确认后才会开始记录关节。'
           : active
-            ? '停止请点击下方按钮。关闭页面不会停止命令。'
+            ? '请点击停止并核对卸力。连续 5 秒无状态轮询将请求停止。'
             : finished
               ? '展开下方输出，核对本轮记录和退出信息。'
               : '双摄先开始录像，确认遥操作后同步记录运动日志。'
@@ -179,31 +181,53 @@
     }
     async function request(action) {
       const id = ++serial
-      if (action === 'start') lockModes(true)
-      if (action !== 'status') pending = true
+      const headers = { 'X-Bridge': key, 'X-Run': String(run) }
+      if (action === 'start') {
+        lockModes(true)
+        startId = crypto.randomUUID()
+        headers['X-Start-Id'] = startId
+        el('startRun').disabled = true
+        el('stopRun').hidden = false
+        el('stopRun').disabled = false
+      }
+      if (action === 'stop') {
+        retryStop = true
+        if (startId) headers['X-Start-Id'] = startId
+        el('prompt').hidden = true
+        el('stopRun').disabled = true
+      }
+      if (action !== 'status') pending = action
       try {
         const res = await fetch('/' + action, {
           method: action === 'status' ? 'GET' : 'POST',
-          headers: { 'X-Bridge': key, 'X-Run': String(run) },
+          headers,
           cache: 'no-store',
-          signal: AbortSignal.timeout(4000),
+          signal: AbortSignal.timeout(action === 'stop' ? 1000 : 4000),
         })
         const s = await res.json()
         if (id !== serial) return
+        // A conflict is authoritative for this run. Never aim a retry at a later run.
+        if (action === 'stop' && (res.ok || res.status === 409)) retryStop = false
         if (!res.ok) throw Error(s.error || '原程序未响应')
+        startId = null
         show(s)
       } catch (e) {
         if (id !== serial) return
-        el('terminalError').textContent = '无法确认执行状态，请检查原程序或重新打开桌面入口。' + e.message
+        el('stopRun').disabled = false
+        el('terminalError').textContent = retryStop
+          ? '停止未确认，正在重试。请立即核对设备状态。'
+          : '无法确认执行状态，请检查原程序或重新打开桌面入口。' + e.message
         el('startRun').disabled = true
         el('prompt').hidden = true
       } finally {
-        if (action !== 'status') pending = false
+        if (id === serial && action !== 'status') pending = null
       }
     }
     for (const action of ['start', 'confirm', 'stop'])
       el(action + 'Run').onclick = () => {
-        if (!pending) request(action)
+        // Stop supersedes an in-flight confirmation or start. Its response
+        // owns the UI until it settles, even if the old request finishes first.
+        if (!pending || (action === 'stop' && pending !== 'stop')) request(action)
       }
     addEventListener('beforeunload', (e) => {
       if (active || pending) {
@@ -212,7 +236,8 @@
       }
     })
     async function poll() {
-      if (!pending) await request('status')
+      // Never renew the capture heartbeat while the requested stop is unacknowledged.
+      if (!pending) await request(retryStop ? 'stop' : 'status')
       setTimeout(poll, active ? 350 : 1000)
     }
     poll()

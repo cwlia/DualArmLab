@@ -7,6 +7,7 @@ import json
 import os
 import secrets
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -76,7 +77,12 @@ class Bridge(live.Viewer):
             return self.reply({"error": "采集页面已更新，请刷新当前网页。"}, status=403)
         if self.path == "/status":
             self.server.seen = time.monotonic()
-            return self.reply(self.summary())
+            term = self.server.terminal
+            with term.lock:
+                if self.headers.get("X-Run") == str(term.run_id):
+                    term.heartbeat()
+                state = self.summary()
+            return self.reply(state)
         if self.path == "/recordings" and self.headers.get("X-Bridge") == self.server.key:
             try:
                 return self.reply({"clips": self.server.recordings.inventory()})
@@ -103,10 +109,13 @@ class Bridge(live.Viewer):
         try:
             with term.lock:
                 run = int(self.headers.get("X-Run", "-1"))
-                if run != term.run_id:
+                token = self.headers.get("X-Start-Id")
+                if self.path == "/stop" and token:
+                    term.cancel_start(run, token)
+                elif run != term.run_id:
                     raise ValueError("界面状态已更新，请重试。")
-                if self.path == "/start":
-                    term.start()
+                elif self.path == "/start":
+                    term.start(token)
                 elif self.path in ("/discard", "/restore"):
                     if term.child is not None:
                         raise ValueError("采集中不能移动录像。")
@@ -195,15 +204,22 @@ def main() -> None:
             lock.write(str(server.server_port))
             lock.flush()
             open_browser(server.server_port)
-            server.timeout = 1
-            while term.state()["active"] or time.monotonic() - server.seen < 120:
-                try:
-                    server.handle_request()
-                except KeyboardInterrupt:
-                    if term.state()["active"]:
-                        term.send("stop", term.run_id)
-                    else:
-                        break
+            exiting = False
+
+            def request_exit(signum, frame):
+                nonlocal exiting
+                exiting = True
+
+            server.timeout = 0.1
+            with contextlib.ExitStack() as cleanup:
+                for sig in (signal.SIGHUP, signal.SIGTERM):
+                    cleanup.callback(signal.signal, sig, signal.signal(sig, request_exit))
+                cleanup.callback(term.shutdown)
+                while not exiting and (term.state()["active"] or time.monotonic() - server.seen < 120):
+                    try:
+                        server.handle_request()
+                    except KeyboardInterrupt:
+                        exiting = True
 
 
 if __name__ == "__main__":
