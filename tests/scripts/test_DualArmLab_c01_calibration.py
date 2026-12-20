@@ -409,6 +409,120 @@ def test_camera_node_renumbering_keeps_identity() -> None:
         check_profile(current, profile)
 
 
+def test_live_camera_follows_id_after_usb_swap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from scripts.DualArmLab.calibration import cameras as camera_ids, visual
+
+    old = {
+        "selected_path": "/dev/v4l/by-path/old-video-index0",
+        "resolved_node": "/dev/video0",
+        "usb_port": "1-2",
+        "idVendor": "05a3",
+        "idProduct": "9230",
+        "v4l2_name": "HD Camera",
+    }
+    setup = {
+        "camera_device": old["selected_path"],
+        "camera_role": "top",
+        "image_size": [640, 480],
+        "fourcc": "YUYV",
+        "setup_id": "example",
+        "board_sha256": "geometry",
+        "synthetic": False,
+    }
+    intr = dict(setup, camera_identity=old)
+    target = "/dev/v4l/by-id/usb-HD_Camera-video-index0"
+    current = dict(old, selected_path=target, resolved_node="/dev/video8", usb_port="7-1.1")
+    monkeypatch.setattr(visual, "ROOT", tmp_path)
+    monkeypatch.setattr(camera_ids, "identity", lambda path: {**current, "selected_path": path})
+    monkeypatch.setattr(camera_ids, "inventory", lambda: [current])
+    default = camera_ids.configured_ids(visual.SO101_CONFIG)["top"]
+    assert visual.live_camera(setup, intr)[0] == default
+    core.write_yaml(tmp_path / "data/calibration/camera_ports.yaml", {"top": target})
+    assert visual.live_camera(setup, intr) == (target, current)
+    assert setup["camera_device"] == old["selected_path"] and old["usb_port"] == "1-2"
+    assert camera_ids.same_camera(dict(current, usb_port="1-3"), current)
+    assert not camera_ids.same_camera(dict(old, usb_port="1-3"), old)
+    assert not camera_ids.same_camera(dict(current, serial="B"), dict(old, serial="A"))
+    current["idProduct"] = "6340"
+    with pytest.raises(ValueError, match="camera_identity"):
+        visual.live_camera(setup, intr)
+
+
+def test_by_id_rejects_indistinguishable_cameras(monkeypatch: pytest.MonkeyPatch) -> None:
+    from scripts.DualArmLab.calibration import cameras as camera_ids
+
+    path = "/dev/v4l/by-id/usb-HD_Camera-video-index0"
+    item = {"idVendor": "05a3", "idProduct": "9230", "usb_port": "1-2", "resolved_node": "/dev/video0"}
+    inventory = [item, dict(item, resolved_node="/dev/video1")]
+    monkeypatch.setattr(camera_ids, "inventory", lambda: inventory)
+    camera_ids.require_unambiguous_path(path, item)
+    inventory.append(dict(item, usb_port="7-1.1", resolved_node="/dev/video2"))
+    with pytest.raises(ValueError, match="同型号"):
+        camera_ids.require_unambiguous_path(path, item)
+    inventory[-1]["serial"] = "unique"
+    camera_ids.require_unambiguous_path(path, item)
+
+
+def test_camera_pair_by_id_preserves_old_binding(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from scripts.DualArmLab.calibration import field
+
+    monkeypatch.setattr(field, "ROOT", tmp_path)
+    monkeypatch.setattr(field, "check_port", lambda role, path: {})
+    monkeypatch.setattr(field.cameras, "inventory", lambda: [])
+    monkeypatch.setattr(field.cameras, "identity", lambda path: {})
+    monkeypatch.setattr("sys.argv", ["field", "pair", "--by-id"])
+    old = {"top": "/dev/v4l/by-path/old-video-index0"}
+    core.write_yaml(field.port_file(), old)
+    field.main()
+    paths = field.configured_ports()
+    assert set(paths) == {"top", "wrist"}
+    assert all(field.cameras.by_id(path) for path in paths.values())
+    (backup,) = (field.port_file().parent / "history").glob("camera_ports-*.yaml")
+    assert core.read_yaml(backup) == old
+
+
+def test_camera_resume_uses_new_binding_without_editing_old_round(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from scripts.DualArmLab.calibration import field
+
+    collection = tmp_path / "图片"
+    root = collection / "第001次标定"
+    previous = "/dev/v4l/by-path/old-video-index0"
+    device = "/dev/v4l/by-id/usb-HD_Camera-video-index0"
+    setup = {
+        "camera_role": "top",
+        "camera_device": previous,
+        "image_size": [640, 480],
+        "fourcc": "YUYV",
+        "round_number": 1,
+        "synthetic": False,
+    }
+    old = {
+        "selected_path": previous,
+        "idVendor": "05a3",
+        "idProduct": "9230",
+        "v4l2_name": "HD",
+        "usb_port": "1-2",
+    }
+    current = dict(old, selected_path=device, usb_port="7-1.1")
+    core.write_yaml(collection / "current_round.yaml", {"directory": root.name})
+    core.write_yaml(root / "setup.yaml", setup)
+    core.write_yaml(root / "Q01.yaml", {"camera_identity": old})
+    calls = []
+    monkeypatch.setattr(field, "ROOT", tmp_path)
+    monkeypatch.setattr(field, "configured_ports", lambda: {"top": device})
+    monkeypatch.setattr(field, "check_port", lambda role, path: current)
+    monkeypatch.setattr(field.capture, "capture", lambda folder, purpose, device: calls.append(device))
+    monkeypatch.setattr("sys.argv", ["field", "top", "more"])
+    field.main()
+    assert calls == [device] and core.read_yaml(root / "setup.yaml") == setup
+    current["idProduct"] = "6340"
+    with pytest.raises(ValueError, match="身份不匹配"):
+        field.main()
+    assert calls == [device]
+
+
 @pytest.mark.parametrize("height", [-1.0, float("nan"), float("inf")])
 def test_invalid_height_does_not_create_session(tmp_path: Path, height: float) -> None:
     root = tmp_path / "bad"

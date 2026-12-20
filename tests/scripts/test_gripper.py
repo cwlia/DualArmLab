@@ -7,6 +7,73 @@ import pytest
 from scripts.DualArmLab.gripper import GripperController
 
 
+def test_pick_contact_under_three_percent_step_limit() -> None:
+    # 实测闭爪片段。前一条限步后的目标、原始请求、实际位置、电流和负载。
+    samples = [
+        (1884, 1858, 1907, 5, -104),
+        (1864, 1858, 1905, 13, -257),
+        (1862, 1831, 1900, 34, -153),
+        (1857, 1831, 1897, 20, -157),
+        (1854, 1805, 1895, 43, -164),
+        (1852, 1805, 1895, 64, -167),
+        (1852, 1779, 1895, 69, -167),
+        (1852, 1779, 1895, 70, -167),
+        (1852, 1752, 1895, 70, -167),
+    ]
+    pick = GripperController(1739, 3196, pick=True)
+    normal = GripperController(1739, 3196)
+    for index, (previous, request, position, current, load) in enumerate(samples):
+        args = {
+            "previous": previous,
+            "request": request,
+            "position": position,
+            "current": current,
+            "load": load,
+        }
+        assert normal.command(**args) == request and normal.contact_raw is None
+        goal = pick.command(**args)
+        if index < len(samples) - 1:
+            assert goal == request and pick.contact_raw is None
+    assert pick.state == "夹持保持" and pick.contact_raw == 1895
+    assert goal == 1881
+    # 策略继续请求全闭。仍有压力则继续减压，电流回落不重新收紧。
+    for _ in range(4):
+        goal = pick.command(previous=goal, request=1739, position=1895, current=69, load=-167)
+    assert goal == 1885
+    for _ in range(10):
+        goal = pick.command(previous=goal, request=1739, position=1895, current=22, load=-65)
+        assert goal == 1885
+    assert pick.command(previous=goal, request=2030, position=1895, current=0, load=0) == 2030
+    assert pick.contact_raw is None and pick.state == "自由跟随"
+
+
+@pytest.mark.parametrize(("current", "load"), [(30, -167), (70, -90), (70, 167)])
+def test_pick_cannot_infer_contact_from_stall_or_one_spike(current: int, load: int) -> None:
+    pick = GripperController(1739, 3196, pick=True)
+    for index in range(8):
+        goal = pick.command(
+            previous=1852,
+            request=1739,
+            position=1895,
+            current=70 if index == 2 else current,
+            load=-167 if index == 2 else load,
+        )
+        assert pick.contact_raw is None
+    assert pick.state == "闭合受阻" and goal == 1895
+
+
+def test_pick_does_not_latch_motion_or_opening() -> None:
+    pick = GripperController(1739, 3196, pick=True)
+    for position in range(1960, 1900, -2):
+        assert (
+            pick.command(previous=position - 43, request=1739, position=position, current=70, load=-167)
+            == 1739
+        )
+    for _ in range(10):
+        assert pick.command(previous=1852, request=2030, position=1895, current=70, load=-167) == 2030
+        assert pick.contact_raw is None and pick.state == "自由跟随"
+
+
 def test_recorded_contact_and_handle_release() -> None:
     grip = GripperController(1739, 3196)
     previous = 1786

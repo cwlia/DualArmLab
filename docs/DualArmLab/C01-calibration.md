@@ -25,11 +25,25 @@ uv run --no-project --active --offline python -c "import cv2; print(cv2.getBuild
 
 核对 `GUI` 为可用后端（如QT5）并验证窗口。后续本文的 `uv run --active --no-sync` 命令应在此已激活环境运行；也可统一改用 `uv run --no-project --active --offline`，它不会同步仓库训练依赖。不要在此环境执行 `uv sync` 或安装整个 LeRobot。内参、外参和验收在同一标定环境计算；项目主环境继续用于训练。
 
-若两台相机名称相同且没有唯一序列号，`devices` 列出的 `by-id` 名称可能冲突。采图时用 `--device /dev/v4l/by-path/实际端口-video-index0`，先遮挡主摄镜头确认画面，再保存。确认后将该路径填入个人 `setup.yaml` 的 `camera_device`；更换USB端口需重新核对身份，不能按 `/dev/videoN` 编号猜测相机角色。
+## 按相机设备 ID 绑定主摄和腕摄
+
+主摄为 HD Camera（`05a3:9230`）、腕摄为 Sonix（`0c45:6340`）时，仓库的 `configs/DualArmLab/so101.yaml` 已配置两路 `by-id` 路径。首次绑定或从旧的插口配置切换时执行一次。
+
+```bash
+# 两台相机都插好后，按项目配置写入本机绑定并备份旧文件
+python -m scripts.DualArmLab.calibration.field pair --by-id
+
+# 查看主摄和腕摄各自对应的设备
+python scripts/DualArmLab/so101.py check
+```
+
+之后换 USB 插口或系统重新编号，重新启动程序即可。主摄扫描、悬停、抓取和补拍会核对设备身份与标定记录。只换插口、镜头和支架未动时沿用原标定。原采集路径留在标定文件中，旧绑定备份在 `~/Work/DualArmLab/data/calibration/history/`。
+
+两台相机如果型号相同且没有可区分的序列号，设备 ID 可能冲突。此时程序提示核对身份，不按 `/dev/videoN` 猜测机位。
 
 ## 同型号相机的本机端口
 
-`so101.py check` 和团队双摄录像优先读取本机的 `~/Work/DualArmLab/data/calibration/camera_ports.yaml`。文件只写机位和稳定端口，缺省时沿用团队配置。把下例中的路径替换为 `devices` 输出的实际路径。单独排查腕摄时只保留 wrist 一行，主摄不会占用这个端口，双摄录像会提示机位不足。切换回两台时逐台遮挡镜头确认，使用不同的物理端口。配置不包含内参或机械臂参数。
+`so101.py check` 和团队双摄录像优先读取本机的 `~/Work/DualArmLab/data/calibration/camera_ports.yaml`。文件只写机位和设备路径，缺省时沿用团队配置。对于无法区分设备 ID 的旧工位，仍支持手动配置下例的 `by-path` 路径。使用这种方式时，换口后需重新遮挡镜头核对角色。单独排查腕摄时只保留 wrist 一行，双摄录像会提示机位不足。
 
 ```yaml
 top: /dev/v4l/by-path/实际主摄路径-video-index0

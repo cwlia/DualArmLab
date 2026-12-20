@@ -20,12 +20,14 @@ from .calibration.core import digest, stamp
 from .geometry import numbers
 from .hover_plan import GAP_MM, HOLD_FRAMES, Arm, PathPlan
 from .hover_vision import FRAMES, SIDE_MM, Cube, detect, locate
-from .interface import FPS, HOVER_TRIAL_SPEEDS, action_request, read_json
+from .interface import FPS, HOVER_TRIAL_SPEEDS, PICK_SPEEDS, action_request, read_json
 from .joints import JOINTS
 from .vision_calibration import Intrinsics, TopCalibration
 
 if TYPE_CHECKING:
     from lerobot.motors import SerialMotorsBus
+
+    from .wrist_turns import WristTurns
 
 # V2 底座与原装闭爪的模型值。手眼结果、诊断外参和曾经下发的目标均不作输入。
 TABLE_Z = -2.4
@@ -35,7 +37,13 @@ TRIAL_GAP_MM = GAP_MM + 15.0
 PARK_SAMPLES = 20
 
 
-class ServoFK(pose.FollowerFK):
+class JawFK(pose.FollowerFK):
+    """带有活动指行程的运动学模型，实机参数从经过校验的舵机读取。"""
+
+    jaw_travel_deg: float
+
+
+class ServoFK(JawFK):
     """本轮单程试停以读取并核对过的舵机行程判定原始角度，保留共用 URDF 的几何和哈希。"""
 
     def __init__(self, bus: SerialMotorsBus) -> None:
@@ -54,7 +62,9 @@ class ServoFK(pose.FollowerFK):
 class ServoArm(Arm):
     """原装活动指绕 J6 旋转。轴心由 web-twin 的 gripper_link 换到 gripper_frame_link，单位 mm。"""
 
-    def __init__(self, fk: ServoFK, shift: float, speed: float | None) -> None:
+    speeds = PICK_SPEEDS
+
+    def __init__(self, fk: JawFK, shift: float, speed: float | None) -> None:
         super().__init__(fk, TIPS, shift, trial_speed=speed)
         self.jaw_travel_deg = fk.jaw_travel_deg
 
@@ -189,8 +199,22 @@ def measure(
     file: Path, profile: tuple, row: dict, fk: pose.FollowerFK, *, trial_speed: float | None = None
 ) -> Trial:
     """直接读取静止反馈、原图和尺量。每次重新拟合并检查两处独立触顶记录。"""
-    _, cfg, intr, key = profile
     paths = read_json(file)
+    park_rows = [json.loads(r) for r in Path(paths["park"]).read_text().splitlines()]
+    return fit_trial(paths, park_rows, profile, row, fk, trial_speed=trial_speed)
+
+
+def fit_trial(
+    paths: dict,
+    park_rows: list[dict],
+    profile: tuple,
+    row: dict,
+    fk: pose.FollowerFK,
+    *,
+    trial_speed: float | None = None,
+) -> Trial:
+    """复用同机触点与本次停放反馈。多块场景由 pick 另行检测和锁定。"""
+    _, cfg, intr, key = profile
     if (
         paths.get("purpose") != "local_contact_trial"
         or paths["setup_id"] != cfg["setup_id"]
@@ -221,7 +245,7 @@ def measure(
     shift = elbow_offset(np.array([[stable(r["rows"])[2], r["distance_mm"]] for r in spans]))
     arm = (
         ServoArm(fk, shift, trial_speed)
-        if isinstance(fk, ServoFK)
+        if isinstance(fk, JawFK)
         else Arm(fk, TIPS, shift, trial_speed=trial_speed)
     )
     board = visual.solve(visual.detect(image(paths["board"]), intr), intr)
@@ -259,7 +283,6 @@ def measure(
         anchors.append(actual[:2])
     if len(anchors) != 2 or np.linalg.norm(anchors[0] - anchors[1]) < 5 or max(checks) > 5:
         raise ValueError("两处独立方块触顶对照未通过")
-    park_rows = [json.loads(r) for r in Path(paths["park"]).read_text().splitlines()]
     parked = stable(park_rows)
     start_rows = [json.loads(r) for r in Path(paths["start"]).read_text().splitlines()]
     ready = stable(start_rows)
@@ -319,18 +342,29 @@ def sample_pose(
     arm_id: str,
     servo_digest: str,
     profile: tuple | None = None,
+    *,
+    turns: WristTurns | None = None,
 ) -> tuple[list[dict], list[np.ndarray]]:
     """只读卸力反馈。记录新示教点时不依赖相机，预演时在静止窗口中途取景。"""
     from . import teleop_guard
 
-    hover.sample(bus)
+    try:
+        hover.sample(bus)
+    except teleop_guard.PositionRangeError as exc:
+        if turns is None:
+            raise
+        turns.inspect(bus, exc)
     rows = []
     frames = []
     for i in range(PARK_SAMPLES):
         if profile is not None and i == PARK_SAMPLES // 2:
             frames = hover.capture(profile)
-        raw = teleop_guard._positions(bus, follower=True, torque=0)
-        units = teleop_guard._units(bus, raw)
+        if turns is not None and turns.offsets:
+            raw = turns.read(bus)
+            preview = turns.planned(raw)
+        else:
+            raw = preview = teleop_guard._positions(bus, follower=True, torque=0)
+        units = teleop_guard._units(bus, preview)
         row = fk.compute(
             [units[n] for n in JOINTS],
             source="follower",
@@ -344,6 +378,8 @@ def sample_pose(
             purpose="session_park" if profile is not None else "hover_ready",
             allowed_for_motion=False,
         )
+        if preview != raw:
+            row.update(preview_raw=preview, wrist_turn_pending=True)
         rows.append(row)
         time.sleep(0.025)
     pose.check_still(rows)
@@ -366,8 +402,10 @@ def capture_session(
     arm_id: str,
     servo_digest: str,
     reference: dict,
+    *,
+    turns: WristTurns | None = None,
 ) -> tuple[Path, dict]:
-    rows, frames = sample_pose(bus, fk, arm_id, servo_digest, profile)
+    rows, frames = sample_pose(bus, fk, arm_id, servo_digest, profile, turns=turns)
     if len(frames) != FRAMES:
         raise ValueError("需要六张主摄原图")
     folder = Path.home() / "dualarmlab-logs" / "hover" / stamp()
@@ -395,6 +433,7 @@ def capture_session(
 
 def run(args: argparse.Namespace) -> None:
     from . import devices, executor, teleop_guard
+    from .wrist_turns import WristTurns
 
     cfg = devices.load_config()
     arm = devices.one_arm(cfg, "follower")
@@ -415,12 +454,15 @@ def run(args: argparse.Namespace) -> None:
         reference.update(start=str(args.start.expanduser().resolve()), custom_start=True)
     if reference is not None:
         print("本次示教起点", reference["start"])
+    turns = WristTurns()
     with devices.open_follower(cfg) as follower:
         fk = ServoFK(follower.bus)
         if reference is not None:
             print("请保持空爪和从臂静止，手离开运动区。正在只读采集关节和主摄画面。", flush=True)
-            file, row = capture_session(follower.bus, profile, fk, arm.robot.id, servo_digest, reference)
-            raw = row["follower_raw"]
+            file, row = capture_session(
+                follower.bus, profile, fk, arm.robot.id, servo_digest, reference, turns=turns
+            )
+            raw = turns.planned(row["follower_raw"])
             trial = measure(file, profile, row, fk, trial_speed=args.resample)
             if trial.scene_cube is None:
                 raise ValueError("缺少本轮主摄原图")
@@ -460,6 +502,7 @@ def run(args: argparse.Namespace) -> None:
             preview = {
                 "status": "preview_only",
                 "allowed_for_motion": False,
+                "wrist_turn_pending": bool(turns.offsets),
                 "assumes_table_contact": path.contact_z_mm is not None,
                 "start_only": args.start_only,
                 "return_to_start": args.return_to_start,
@@ -496,7 +539,9 @@ def run(args: argparse.Namespace) -> None:
                 print("在方块上方保持，不回程。")
         print("预计 J1–J5 终点", requests[-1, :5].round(1), "°")
         if not args.execute:
-            print("只读预检通过，未上力。")
+            print(
+                "路线试算通过，仍有腕部跨圈，未清圈、未上力。" if turns.offsets else "只读预检通过，未上力。"
+            )
             return
         hover._confirm_and_follow(
             follower,
@@ -510,6 +555,7 @@ def run(args: argparse.Namespace) -> None:
             start_only=args.start_only,
             return_to_start=args.return_to_start,
             log_directory=file.parent if reference is not None else None,
+            turns=turns,
         )
 
 

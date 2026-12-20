@@ -19,6 +19,8 @@ GAP_MM = 60.0
 HOLD_FRAMES = 3 * FPS
 SPEED_MM_S = 45.0
 SPEED_DEG_S = 18.0
+_MIN_DOWN_COS = 0.85
+MAX_DOWN_TILT_DEG = math.degrees(math.acos(_MIN_DOWN_COS))
 # J2–J4 俯仰合计由路径给出。固定 J5 和 J6，保留三维位置的三个自由度。
 _AXES = np.array([[1, 0, 0, 0, 0, 0], [0, 1, 0, -1, 0, 0], [0, 0, 1, -1, 0, 0]])
 # web-twin 原装从臂的掌部、腕摄及支架在工具坐标系中的近似包围盒（mm）。
@@ -96,6 +98,8 @@ class PathPlan:
 
 
 class Arm:
+    speeds = HOVER_TRIAL_SPEEDS
+
     def __init__(
         self,
         fk: FollowerFK,
@@ -106,10 +110,10 @@ class Arm:
         trial_speed: float | None = None,
     ) -> None:
         self.fk = fk
-        if trial_speed is not None and trial_speed not in HOVER_TRIAL_SPEEDS:
-            raise ValueError("单程试停只支持 1 或 1.5 倍速")
+        if trial_speed is not None and trial_speed not in self.speeds:
+            raise ValueError(f"不支持该规划倍速，可选 {tuple(self.speeds)}")
         self.speed_deg_s, self.speed_mm_s = (
-            (SPEED_DEG_S, SPEED_MM_S) if trial_speed is None else HOVER_TRIAL_SPEEDS[trial_speed]
+            (SPEED_DEG_S, SPEED_MM_S) if trial_speed is None else self.speeds[trial_speed]
         )
         self.tips = numbers(tips_mm, (1 if single_probe else 2, 3), "指尖工具坐标 mm")
         self.offset = float(numbers(j3_deg, (), "J3 模型补偿"))
@@ -139,10 +143,13 @@ class Arm:
         if check:
             self.check_limits(raw, model)
         pose = np.asarray(self.fk.compute(model)["T_base_tool"])
-        if check and require_down and pose[2, 2] > -0.85:
+        if check and require_down and pose[2, 2] > -_MIN_DOWN_COS:
             tilt = math.degrees(math.acos(np.clip(-pose[2, 2], -1, 1)))
-            raise ValueError(f"接近方块时夹爪偏离竖直向下 {tilt:.1f}°，要求不超过 31.8°")
-        if entry_cube is not None and pose[2, 2] > -0.85:
+            raise ValueError(
+                f"接近方块时夹爪偏离竖直向下 {tilt:.3f}°，上限 {MAX_DOWN_TILT_DEG:.3f}°，"
+                f"超出 {tilt - MAX_DOWN_TILT_DEG:.3g}°"
+            )
+        if entry_cube is not None and pose[2, 2] > -_MIN_DOWN_COS:
             _check_turn(pose, entry_cube)
         return pose[:3, 3] * 1000 + self.tip_offsets(raw[5]) @ pose[:3, :3].T
 

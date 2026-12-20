@@ -10,7 +10,7 @@ import numpy as np
 
 from ..interface import IMAGE_SHAPE
 from .board import BOARD_PATH, detect_board, draw_detection, printed_center_distance
-from .cameras import identity, require_unambiguous_path
+from .cameras import identity, require_unambiguous_path, same_camera
 from .core import camera_role, digest, image_directory, numeric, read_yaml, require_top, stamp, write_yaml
 
 
@@ -62,12 +62,7 @@ def check_profile(meta: dict[str, Any], intrinsics: dict[str, Any]) -> None:
         raise ValueError("Image/intrinsics mismatch: camera role")
     if printed_center_distance(meta) != printed_center_distance(intrinsics):
         raise ValueError("Image/intrinsics mismatch: printed board size")
-    # Linux can renumber /dev/videoN after reconnecting the same physical camera.
-    identities = [
-        {k: v for k, v in item["camera_identity"].items() if k != "resolved_node"}
-        for item in (meta, intrinsics)
-    ]
-    if identities[0] != identities[1]:
+    if not same_camera(meta["camera_identity"], intrinsics["camera_identity"]):
         raise ValueError("Image/intrinsics mismatch: camera_identity")
     for key in ["image_size", "fourcc", "setup_id", "board_sha256", "synthetic"]:
         if meta[key] != intrinsics[key]:

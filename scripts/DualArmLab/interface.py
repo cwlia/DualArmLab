@@ -24,12 +24,15 @@ SO101_CONFIG = CONFIG_DIR / "so101.yaml"
 FPS = 30
 # 单程悬停相对最近实测速度的倍率，对应规划上限（度/秒、毫米/秒）。
 HOVER_TRIAL_SPEEDS = {1.0: (20.0, 50.0), 1.5: (30.0, 75.0)}
+# 仅抓放入口有 2 倍档。控制周期、J6 接触调节和独立 hover 的档位不变。
+PICK_SPEEDS = {**HOVER_TRIAL_SPEEDS, 2.0: (40.0, 100.0)}
 IMAGE_SHAPE = (480, 640, 3)
 VIEWS = ("top", "wrist")
 IMAGE_KEYS = tuple(f"observation.images.{name}" for name in VIEWS)
 AXES = tuple(f"{name}.pos" for name in JOINTS)
 ROBOT_TYPE = "so_follower"
 MODEL_INTERFACE = "dualarmlab_interface.json"
+PICK_TASK = "Pick up the black cube from hover, lift it and hold it steady."
 
 
 def configured_task() -> str:
@@ -52,7 +55,7 @@ def report_tasks(source: str, tasks: list[str]) -> None:
         raise ValueError(f"{source}缺少有效的任务描述")
     print(f"{source}任务  {tasks!r}")
     expected = configured_task()
-    if tasks != [expected]:
+    if tasks != [expected] and tasks != [PICK_TASK]:
         print(f"提醒  {source}任务与当前试录配置不同。请核对批次，保留原标签。当前配置  {expected!r}")
 
 

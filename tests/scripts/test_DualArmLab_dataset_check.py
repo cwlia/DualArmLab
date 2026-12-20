@@ -56,6 +56,22 @@ def test_distinct_episode_zero_and_legal_shared_layout(manifest: dict) -> None:
     assert qc.audit(manifest, SAMPLE / "frames.csv", 1).padded_steps == 0
 
 
+def test_pick_ends_on_hold_without_any_carry_frames(manifest: dict) -> None:
+    raw, clip = manifest["episodes"][0], manifest["clips"][0]
+    raw.update(total_frames=12, H=6, B=7, R=8, E=10)
+    clip["clip_end"] = "H"
+    assert not errors(manifest)
+    clip["clip_end"] = "E"
+    assert "crop_length" in errors(manifest)
+    clip["clip_end"] = "L"
+    assert "invalid_clip" in errors(manifest)
+    clip["clip_end"] = "H"
+    raw["H"] = raw["B"]
+    assert "stage_order" in errors(manifest)
+    raw.pop("H")
+    assert "invalid_clip" in errors(manifest)
+
+
 def test_readme_inclusive_42_to_218(tmp_path: Path, manifest: dict, frames: list[dict]) -> None:
     raw, clip = manifest["episodes"][0], manifest["clips"][0]
     raw.update(S=42, G=57, L=65, B=160, R=190, E=218, total_frames=219)

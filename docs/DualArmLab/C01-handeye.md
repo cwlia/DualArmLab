@@ -6,7 +6,7 @@
 
 - 机械臂组确认腕摄与工具帧刚性连接，尤其确认转动 J5 后两者之间没有相对运动。若支架在 J5 上游，必须先更正安装或共同重新定义参考帧。卡尺量得的镜筒距离和腕摄像素准星不能代替手眼外参。
 - 在仓库根目录运行。内参采集用带图形界面的 OpenCV、NumPy 和 PyYAML。采集手眼配对时需要团队的 LeRobot、串口读取及 Placo 正运动学环境。离线求解不需要接通机械臂。
-- 用 `python -m scripts.DualArmLab.calibration.field devices` 核对实际 USB 口。在用户目录配置 `~/Work/DualArmLab/data/calibration/camera_ports.yaml`，或执行 `python -m scripts.DualArmLab.calibration.field pair --top-port 主摄口号 --wrist-port 腕摄口号`。端口号取自 by-path，示例为 1.3。先分别预览核实机位，关闭其他采集窗口。
+- 用 `python -m scripts.DualArmLab.calibration.field devices` 核对设备 ID。项目配置中的 HD Camera 主摄与 Sonix 腕摄首次使用时执行 `python -m scripts.DualArmLab.calibration.field pair --by-id`。换 USB 插口后沿用绑定。若同型号相机无法区分，参见[相机绑定说明](C01-calibration.md)。先分别预览核实机位，关闭其他采集窗口。
 
 ## 2　腕摄内参
 
