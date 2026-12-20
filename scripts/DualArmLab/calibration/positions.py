@@ -600,12 +600,12 @@ def main() -> None:
         guide = core.numeric(args.rim, (8,)).reshape(4, 2)
         visual.corner_center(guide, intr)
     cv.setNumThreads(2)
-    with visual.stream(setup, intr) as (read, _):
+    with visual.stream(setup, intr) as (read, ident):
         win = tk.Tk()
         try:
             monitor = Monitor(win, read, folder, intr, pose, guide)
             monitor.tick()
-            print("主摄已启动", setup["camera_device"], monitor.hint.cget("text"), flush=True)
+            print("主摄已启动", ident["selected_path"], monitor.hint.cget("text"), flush=True)
             win.mainloop()
         finally:
             win.destroy()

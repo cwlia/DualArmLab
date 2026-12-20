@@ -7,6 +7,7 @@ from pathlib import Path
 
 import cv2
 
+from ..interface import SO101_CONFIG
 from . import cameras, capture, core, rounds, workflow
 
 ROOT = core.DEFAULT_ROOT.parents[2]
@@ -47,11 +48,12 @@ def set_ports(mapping):
     if len(set(mapping.values())) != len(mapping):
         raise ValueError("需要两个不同的端口")
     for role, path in mapping.items():
-        check_port(role, path)
+        item = check_port(role, path)
+        cameras.require_unambiguous_path(path, item)
     if len({Path(d).resolve() for d in mapping.values()}) != len(mapping):
         raise ValueError("两个端口指向同一设备")
     core.write_yaml(port_file(), mapping, archive=True)
-    print("已更新本机端口", mapping, "请遮挡镜头核对机位。")
+    print("已更新本机相机绑定", mapping, "请遮挡镜头核对机位。")
 
 
 def check_port(role, path):
@@ -112,10 +114,11 @@ def read_stream(path, *, preview=False, count=30):
 
 def probe():
     devices = physical_cameras()
-    roles = {v: LABELS[k] for k, v in configured_ports().items()}
+    roles = {str(Path(v).resolve()): (LABELS[k], v) for k, v in configured_ports().items()}
     print(f"检测到 {len(devices)} 个 USB 相机视频入口，同机附加节点不重复计数。", flush=True)
     for path, item in devices:
-        print(roles.get(path, "未分配"), item.get("usb_port"), item["resolved_node"], path, flush=True)
+        label, path = roles.get(item["resolved_node"], ("未分配", path))
+        print(label, item.get("usb_port"), item["resolved_node"], path, flush=True)
         if (item.get("idVendor"), item.get("idProduct")) not in (MODEL, SONIX):
             print("其他型号，未自动试读。")
             continue
@@ -166,15 +169,21 @@ def main():
     parser.add_argument("--port", help="单机口，如 2.2")
     parser.add_argument("--top-port", help="双摄主摄口")
     parser.add_argument("--wrist-port", help="双摄腕摄口")
+    parser.add_argument("--by-id", action="store_true", help="按照 so101.yaml 中两台相机的 USB ID 绑定")
     parser.add_argument("--printed-center-distance", type=float, help="首次创建模板时必填，实测同排圆心距 mm")
     parser.add_argument("--block-height", type=float)
     parser.add_argument("--box-height", type=float)
     a = parser.parse_args()
+    if a.by_id and (a.role != "pair" or a.port or a.top_port or a.wrist_port):
+        parser.error("--by-id 仅用于 pair，不能同时指定插口")
     if a.action != "start" and (
         any(v is not None for v in (a.printed_center_distance, a.block_height, a.box_height))
     ):
         parser.error("采集模式和新模板尺寸仅用于 start")
     if a.role == "pair":
+        if a.by_id:
+            set_ports(cameras.configured_ids(SO101_CONFIG))
+            return
         if not a.top_port or not a.wrist_port:
             parser.error("pair --top-port 主摄口 --wrist-port 腕摄口")
         set_ports({"top": by_port(a.top_port), "wrist": by_port(a.wrist_port)})
@@ -286,21 +295,22 @@ def main():
         "objects": "objects",
     }
     if op in purposes:
-        if cfg["camera_device"] != path:
-            raise ValueError("当前端口与本轮记录不一致，请恢复原接线或确认实物后 start 新轮。")
         if op != "start":
             identity = check_port(role, path)
             expected = cfg.get("capture_usb_model")
-            if expected is None:
+            changed = cfg["camera_device"] != path
+            if changed or expected is None:
                 for entry in sorted(root.glob("Q*.yaml")) + [root / f"{role}_intrinsics.yaml"]:
                     camera = core.read_yaml(entry).get("camera_identity") or {}
                     if camera.get("idVendor") and camera.get("idProduct"):
-                        expected = [camera["idVendor"], camera["idProduct"]]
+                        expected = expected or [camera["idVendor"], camera["idProduct"]]
                         break
+                if changed and not (cameras.by_id(path) and cameras.same_camera(identity, camera)):
+                    raise ValueError("当前设备与本轮相机身份不匹配，请核对机位和设备 ID。")
             if expected and [identity["idVendor"], identity["idProduct"]] != expected:
                 raise ValueError("本轮相机型号已改变，请确认实物后另开新轮。")
-        print("请先遮挡再移开当前镜头核对机位。按 S 保存原图，按 Q 退出。", flush=True)
-        capture.capture(root, purposes[op])
+        print("当前相机", path, "请先遮挡再移开镜头核对机位。按 S 保存原图，按 Q 退出。", flush=True)
+        capture.capture(root, purposes[op], device=path)
     elif op == "fit":
         workflow.intrinsics(root)
     elif op == "check":

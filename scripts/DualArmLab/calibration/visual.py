@@ -7,6 +7,7 @@ from contextlib import contextmanager
 import cv2
 import numpy as np
 
+from ..interface import SO101_CONFIG
 from . import board, cameras, capture, core, rounds
 
 ROOT = core.DEFAULT_ROOT.parents[2]
@@ -30,18 +31,28 @@ def calibration(role, number):
     return folder, setup, intr, core.digest(path)
 
 
-@contextmanager
-def stream(setup, intr):
-    capture.require_live_size(setup["image_size"])
-    device = setup["camera_device"]
+def live_camera(setup: dict, intr: dict) -> tuple[str, dict]:
+    """主摄扫描、悬停和抓取共用机位核对。旧标定文件始终保留采集时的端口。"""
+    ports = cameras.local_camera_paths(ROOT / "data/calibration/camera_ports.yaml")
     role = setup["camera_role"]
+    if not ports:
+        ports = cameras.configured_ids(SO101_CONFIG)
+    need(role in ports, f"本机尚未绑定 {role} 相机")
+    device = ports[role]
     need(
-        cameras.local_camera_paths(ROOT / "data/calibration/camera_ports.yaml").get(role) == device,
-        "端口映射有变化，请先核实实物相机和本轮配置",
+        cameras.by_id(device) or device == setup["camera_device"],
+        "端口映射有变化，请核实机位或按设备 ID 绑定",
     )
     ident = cameras.identity(device)
     cameras.require_unambiguous_path(device, ident)
     capture.check_profile(dict(setup, camera_identity=ident), intr)
+    return device, ident
+
+
+@contextmanager
+def stream(setup, intr):
+    capture.require_live_size(setup["image_size"])
+    device, ident = live_camera(setup, intr)
     cap = cv2.VideoCapture(device, cv2.CAP_V4L2)
     try:
         need(cap.isOpened(), "相机未打开，先关闭其他预览")
@@ -243,7 +254,7 @@ def wrist(action, number, target, corners=False):
         need(
             ref.get("status") == "pixel_reference_only_unvalidated"
             and ref.get("image_size") == size
-            and ref.get("camera_identity", {}).get("selected_path") == setup["camera_device"],
+            and cameras.same_camera(ref.get("camera_identity", {}), intr["camera_identity"]),
             "请复核腕摄机位和参考图",
         )
         print("复现观察条件", ref["condition"], "三次参考像素最大间距", round(spread, 2), "px")

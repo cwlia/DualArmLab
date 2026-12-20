@@ -15,7 +15,7 @@
   check     查看仓库配置、依赖与设备路径（不打开设备）
   collect   引导完成单条遥操录制并保存原始对齐记录与质检
   ingest    对已有 video --teleop 目录做离线整理（不访问设备）
-  annotate  回看录像标注 S/G/L/B/R/E 阶段帧，可重复编辑
+  annotate  回看录像标注 S/G/L/[H]/B/R/E 阶段帧，可重复编辑
   suggest   根据运动日志推断阶段帧候选并生成复核拼图（须人工确认）
   report    查看批次内各试次的质检结果
   export    将合格试次导出为 LeRobotDataset v3（原始集 + 训练/验证裁剪集）
@@ -47,9 +47,9 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING or __package__:
-    from .interface import AXES, FPS, IMAGE_SHAPE, ROBOT_TYPE, VIEWS, dataset_info
+    from .interface import AXES, FPS, IMAGE_SHAPE, PICK_TASK, ROBOT_TYPE, VIEWS, dataset_info
 else:
-    from interface import AXES, FPS, IMAGE_SHAPE, ROBOT_TYPE, VIEWS, dataset_info
+    from interface import AXES, FPS, IMAGE_SHAPE, PICK_TASK, ROBOT_TYPE, VIEWS, dataset_info
 
 # ── 协议常量（《人工数采协议 v3.0》/ 仓库配置） ──────────────────────────────
 NS = 1_000_000_000
@@ -59,6 +59,7 @@ MAX_SYNC_MS = 33.3  # 单帧周期，图像年龄/双摄时差复核线
 GAP_REVIEW_MS = 50.0  # 录像间隔复核线
 VIEW_LABELS = {"top": "主摄", "wrist": "腕摄"}
 STAGE_KEYS = ("S", "G", "L", "B", "R", "E")
+PICK_STAGE_KEYS = ("S", "G", "L", "H", "B", "R", "E")
 SPLIT_PREFIX = {"pilot": "PIL", "train": "T", "val": "V", "control": "D", "acceptance": "A"}
 FROZEN = {("P1", "B3"), ("P2", "B1"), ("P3", "B2"), ("P4", "B3"), ("P5", "B1")}
 CUBE_CHOICES = ("P1", "P2", "P3", "P4", "P5")
@@ -508,6 +509,11 @@ def _view_stats(stamps: list[int]) -> dict[str, Any]:
     }
 
 
+def _stage_keys(stages: dict[str, Any]) -> tuple[str, ...]:
+    """原片保留整次抓放。H 是抬稳后、开始搬运前的最后一帧。"""
+    return PICK_STAGE_KEYS if stages.get("H") is not None else STAGE_KEYS
+
+
 def _stage_qc_issues(
     rows: list[Any], stages: dict[str, int | None], total_frames: int
 ) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
@@ -516,7 +522,8 @@ def _stage_qc_issues(
     warnings: list[dict[str, str]] = []
     if any(stages.get(k) is None for k in STAGE_KEYS):
         return errors, warnings
-    values = [stages[k] for k in STAGE_KEYS]
+    keys = _stage_keys(stages)
+    values = [stages[k] for k in keys]
     if not all(type(v) is int for v in values):
         errors.append(_issue("stage_type", f"阶段帧需为整数，收到 {values}"))
         return errors, warnings
@@ -527,7 +534,7 @@ def _stage_qc_issues(
         errors.append(
             _issue(
                 "stage_order",
-                f"须满足 0 ≤ S < G < L < B < R < E < {total_frames}，收到 {values}",
+                f"须满足 0 ≤ {' < '.join(keys)} < {total_frames}，收到 {values}",
             )
         )
         return errors, warnings
@@ -538,7 +545,7 @@ def _stage_qc_issues(
                 f"E 后仅 {total_frames - 1 - stages['E']} 帧，不足约 1 秒观察时间",
             )
         )
-    for name in STAGE_KEYS:
+    for name in keys:
         idx = stages[name]
         row = rows[idx]
         top_frame = row["top_frame"] if isinstance(row, dict) else row.top_frame
@@ -695,15 +702,16 @@ def qc_episode(
 # ── 阶段帧与状态 ────────────────────────────────────────────────────────────
 def parse_stage_text(text: str, total_frames: int | None = None) -> dict[str, int]:
     parts = [part.strip() for part in text.split(",")]
-    if len(parts) != len(STAGE_KEYS):
-        raise ValueError("--frames 需要 6 个整数，顺序 S,G,L,B,R,E，例如 42,57,65,160,190,218")
+    keys = PICK_STAGE_KEYS if len(parts) == 7 else STAGE_KEYS
+    if len(parts) != len(keys):
+        raise ValueError("--frames 需要 6 个整数 S,G,L,B,R,E 或 7 个整数 S,G,L,H,B,R,E")
     try:
         values = [int(part) for part in parts]
     except ValueError as exc:
         raise ValueError(f"阶段帧必须为整数：{text!r}") from exc
-    stages = dict(zip(STAGE_KEYS, values, strict=True))
+    stages = dict(zip(keys, values, strict=True))
     if list(values) != sorted(values) or len(set(values)) != len(values):
-        raise ValueError(f"须满足 0 ≤ S < G < L < B < R < E，收到 {values}")
+        raise ValueError(f"须满足 0 ≤ {' < '.join(keys)}，收到 {values}")
     if any(v < 0 for v in values):
         raise ValueError("阶段帧不能为负")
     if total_frames is not None and values[-1] >= total_frames:
@@ -725,7 +733,7 @@ def _status_for(qc: dict[str, Any], stages: dict[str, Any]) -> str:
 
 def _stage_details(rows: list[Any], stages: dict[str, Any]) -> dict[str, Any]:
     details: dict[str, Any] = {}
-    for name in STAGE_KEYS:
+    for name in _stage_keys(stages):
         idx = stages.get(name)
         if type(idx) is int and 0 <= idx < len(rows):
             row = rows[idx]
@@ -932,7 +940,7 @@ def _print_summary(session: dict[str, Any], session_json: Path | None = None) ->
     control = stats["control"]
     align = stats["alignment"]
     stages = session["stages"]
-    stage_text = "/".join("-" if stages.get(key) is None else str(stages[key]) for key in STAGE_KEYS)
+    stage_text = " ".join(f"{key}={stages.get(key, '-')}" for key in _stage_keys(stages))
     parts = [
         f"试次 {session['trial_id']} [{session['status']}] {session['split']} {session['cube']}/{session['box']}",
         f"{session['total_frames']}帧/{align['duration_s']:.1f}s 主摄{views['top']['fps']:.2f} 腕摄{views['wrist']['fps']:.2f} 控制{control['hz']:.2f}Hz",
@@ -1055,9 +1063,9 @@ def _apply_stages(
     if stages is not None:
         if not all(type(v) is int for v in stages.values()):
             raise ValueError("阶段帧必须全部为整数")
-        parse_stage_text(",".join(str(stages[k]) for k in STAGE_KEYS), session["total_frames"])
+        parse_stage_text(",".join(str(stages[k]) for k in _stage_keys(stages)), session["total_frames"])
     else:
-        stages = {key: session.get("stages", {}).get(key) for key in STAGE_KEYS}
+        stages = session["stages"].copy()
     if mark == "合格" and not _stages_complete(stages):
         raise ValueError("阶段帧未标全，不能标为合格")
     rows = _load_alignment_objs(_session_dir(out_root, batch_id, trial_id) / "alignment.csv")
@@ -1119,7 +1127,7 @@ def _annotate_tk(
             cap.release()
         raise RuntimeError("无法打开双摄 MP4，请确认视频可解码或改用 --frames")
 
-    stages: dict[str, int | None] = {key: initial.get(key) for key in STAGE_KEYS}
+    stages: dict[str, int | None] = {key: initial.get(key) for key in PICK_STAGE_KEYS}
     state: dict[str, Any] = {"index": 0, "playing": False, "after": None, "result": None}
     cache: dict[int, dict[str, Any]] = {}
     keep: list[Any] = []
@@ -1162,7 +1170,7 @@ def _annotate_tk(
     header.pack(fill="x")
     help_label = tk.Label(
         root,
-        text="空格 播放/暂停 | a/d 或 ←/→ 逐帧 | s g l b r e 标当前帧 | x 清空 | w/Enter 保存 | q/Esc 不保存退出",
+        text="空格 播放/暂停 | a/d 或 ←/→ 逐帧 | s g l [h] b r e 标当前帧 | x 清空 | w/Enter 保存 | q/Esc 不保存退出",
         bg="black",
         fg="#b4dcff",
         anchor="w",
@@ -1176,7 +1184,7 @@ def _annotate_tk(
         index = state["index"]
         header_var.set(
             f"帧 {index}/{total - 1}   "
-            + "  ".join(f"{k}={'-' if stages.get(k) is None else stages[k]}" for k in STAGE_KEYS)
+            + "  ".join(f"{k}={'-' if stages.get(k) is None else stages[k]}" for k in PICK_STAGE_KEYS)
         )
         try:
             images = frames_at(index)
@@ -1241,11 +1249,11 @@ def _annotate_tk(
         root.destroy()
 
     def save() -> None:
-        values = [stages.get(k) for k in STAGE_KEYS]
+        values = [stages.get(k) for k in _stage_keys(stages)]
         if not all(type(v) is int for v in values):
             header_var.set(
                 "阶段帧未标全："
-                + "  ".join(f"{k}={'-' if stages.get(k) is None else stages[k]}" for k in STAGE_KEYS)
+                + "  ".join(f"{k}={'-' if stages.get(k) is None else stages[k]}" for k in PICK_STAGE_KEYS)
             )
             return
         try:
@@ -1254,7 +1262,7 @@ def _annotate_tk(
             header_var.set(f"无法保存：{exc}")
             return
         stop_play()
-        state["result"] = {k: stages[k] for k in STAGE_KEYS}
+        state["result"] = {k: stages[k] for k in _stage_keys(stages)}
         root.destroy()
 
     def on_key(event: Any) -> None:
@@ -1266,7 +1274,7 @@ def _annotate_tk(
             step(1)
         elif key in ("Left", "a"):
             step(-1)
-        elif len(ch) == 1 and ch in "sglbre":
+        elif len(ch) == 1 and ch in "sglhbre":
             stop_play()
             stages[ch.upper()] = state["index"]
             print(f"  {ch.upper()} = {state['index']}", flush=True)
@@ -1274,7 +1282,7 @@ def _annotate_tk(
         elif len(ch) == 1 and ch == "x":
             stop_play()
             stages.clear()
-            stages.update(dict.fromkeys(STAGE_KEYS))
+            stages.update(dict.fromkeys(PICK_STAGE_KEYS))
             print("  已清空阶段帧", flush=True)
             render()
         elif ch == "w" or key in ("Return", "KP_Enter"):
@@ -1314,7 +1322,7 @@ def _annotate_interactive(
         for cap in caps.values():
             cap.release()
         raise RuntimeError("无法打开双摄 MP4，请确认视频可解码或改用 --frames")
-    stages: dict[str, int | None] = {key: session.get("stages", {}).get(key) for key in STAGE_KEYS}
+    stages: dict[str, int | None] = {key: session.get("stages", {}).get(key) for key in PICK_STAGE_KEYS}
     index = 0
     playing = False
     cache: dict[int, dict[str, Any]] = {}
@@ -1347,10 +1355,10 @@ def _annotate_interactive(
         canvas[76 : 76 + IMAGE_SHAPE[0], 0 : IMAGE_SHAPE[1]] = images["top"]
         canvas[76 : 76 + IMAGE_SHAPE[0], IMAGE_SHAPE[1] :] = images["wrist"]
         header = f"frame {i}/{total - 1}   " + "  ".join(
-            f"{k}={'-' if stages.get(k) is None else stages[k]}" for k in STAGE_KEYS
+            f"{k}={'-' if stages.get(k) is None else stages[k]}" for k in PICK_STAGE_KEYS
         )
         cv2.putText(canvas, header, (8, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 255), 1, cv2.LINE_AA)
-        help_text = "space play/pause | a/d step | s g l b r e mark | x clear | w save | q quit"
+        help_text = "space play/pause | a/d step | s g l [h] b r e mark | x clear | w save | q quit"
         cv2.putText(
             canvas, help_text, (8, 50), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (180, 220, 255), 1, cv2.LINE_AA
         )
@@ -1384,14 +1392,16 @@ def _annotate_interactive(
                 )
         return canvas
 
-    print("交互标注：空格 播放/暂停；a/d 或方向键 逐帧；s g l b r e 标当前帧；x 清空；w 保存；q 不保存退出。")
+    print(
+        "交互标注：空格 播放/暂停；a/d 或方向键 逐帧；s g l [h] b r e 标当前帧；x 清空；w 保存；q 不保存退出。"
+    )
     try:
         cv2.namedWindow("DualArmLab stage annotate", cv2.WINDOW_NORMAL)
     except cv2.error:
         for cap in caps.values():
             cap.release()
         print("当前 OpenCV 无图形界面支持（headless），改用 tkinter 标注窗口。", flush=True)
-        initial = {key: stages.get(key) for key in STAGE_KEYS}
+        initial = {key: stages.get(key) for key in PICK_STAGE_KEYS}
         return _annotate_tk(session, video_dir, total, initial, align_rows)
     try:
         while True:
@@ -1412,23 +1422,23 @@ def _annotate_interactive(
             elif key in (ord("a"), 81):
                 playing = False
                 index = max(0, index - 1)
-            elif key in map(ord, ("s", "g", "l", "b", "r", "e")):
+            elif key in map(ord, ("s", "g", "l", "h", "b", "r", "e")):
                 stages[chr(key).upper()] = index
                 print(f"  {chr(key).upper()} = {index}", flush=True)
                 playing = False
             elif key == ord("x"):
-                stages = dict.fromkeys(STAGE_KEYS)
+                stages = dict.fromkeys(PICK_STAGE_KEYS)
                 print("  已清空阶段帧", flush=True)
             elif key in (ord("w"), 13):
                 try:
-                    values = [stages[k] for k in STAGE_KEYS]
+                    values = [stages[k] for k in _stage_keys(stages)]
                     if not all(type(v) is int for v in values):
                         raise ValueError("阶段帧未标全")
                     parse_stage_text(",".join(str(v) for v in values), total)
                 except ValueError as exc:
                     print(f"  无法保存：{exc}", flush=True)
                     continue
-                return {k: stages[k] for k in STAGE_KEYS}  # type: ignore[return-value]
+                return {k: stages[k] for k in _stage_keys(stages)}  # type: ignore[return-value]
             elif key in (ord("q"), 27):
                 print("  已退出标注，未保存。")
                 return None
@@ -1515,7 +1525,7 @@ def _episode_csv_row(session: dict[str, Any], episode_index: int | str = "") -> 
         "box": session.get("box", ""),
         "status": session.get("status", ""),
         "total_frames": session.get("total_frames", ""),
-        **{key: "" if stages.get(key) is None else stages[key] for key in STAGE_KEYS},
+        **{key: "" if stages.get(key) is None else stages[key] for key in PICK_STAGE_KEYS},
         "top_fps": views.get("top", {}).get("fps", ""),
         "wrist_fps": views.get("wrist", {}).get("fps", ""),
         "top_gaps_gt_50ms": views.get("top", {}).get("gap_gt_50ms", ""),
@@ -1549,6 +1559,35 @@ def _add_dataset_frame(dataset: Any, np: Any, row: Any, top_img: Any, wrist_img:
     )
 
 
+def _check_pick_sources(out_root: Path, eligible: list[dict[str, Any]]) -> None:
+    """在写视频前排除混合机位、重复原片和同一数据根目录下的训练验证泄漏。"""
+    if len({(s.get("config_id"), s.get("calibration_id")) for s in eligible}) != 1:
+        raise ValueError("抓取专项不能混合配置号或标定版本，请分批导出")
+
+    def identity(session: dict[str, Any]) -> tuple[str, str] | None:
+        hashes = session.get("source_sha256") or {}
+        if hashes.get("top.mp4") and hashes.get("wrist.mp4"):
+            return hashes["top.mp4"], hashes["wrist.mp4"]
+        return None
+
+    seen: dict[tuple[str, str], str] = {}
+    for session in eligible:
+        source = identity(session)
+        if source is None:
+            raise ValueError(f"{session['trial_id']} 缺少双摄原片摘要，请重新导入")
+        if source in seen:
+            raise ValueError(f"{session['trial_id']} 和 {seen[source]} 使用同一对双摄原片")
+        seen[source] = session["trial_id"]
+    other = "val" if eligible[0]["split"] == "train" else "train"
+    for path in out_root.glob("*/sessions/*.json"):
+        item = json.loads(path.read_text(encoding="utf-8"))
+        if item.get("status") != "合格" or item.get("split") != other:
+            continue
+        source = identity(item)
+        if source and source in seen:
+            raise ValueError(f"{seen[source]} 与 {path} 重复，训练和验证不能用同一对双摄原片")
+
+
 def command_export(args: argparse.Namespace) -> None:
     repo = _repo_root()
     out_root = _resolve_out(args.output_root)
@@ -1575,13 +1614,23 @@ def command_export(args: argparse.Namespace) -> None:
     split = next(iter(splits))
     raw_dataset_id = dataset_id
     make_derived = split in ("train", "val")
-    derived_dataset_id = f"{dataset_id}_act" if make_derived else None
+    if args.pick_only:
+        if not make_derived:
+            raise ValueError("--pick-only 仅用于 train/val，其他用途请保留原片")
+        missing = [s["trial_id"] for s in eligible if type(s["stages"].get("H")) is not int]
+        if missing:
+            raise ValueError(f"抓取专项缺少 H 帧，请先 annotate 补标并复核 {', '.join(missing)}")
+        _check_pick_sources(out_root, eligible)
+    variant = "pick" if args.pick_only else "act"
+    clip_end = "H" if args.pick_only else "E"
+    derived_dataset_id = f"{dataset_id}_{variant}" if make_derived else None
 
     chunk_size = args.chunk_size if args.chunk_size is not None else _read_chunk_size(repo)
     if chunk_size <= 0:
         raise ValueError("--chunk-size 必须为正整数")
     raw_root = batch_dir / "dataset_raw"
-    der_root = batch_dir / "dataset_act"
+    der_root = batch_dir / f"dataset_{variant}"
+    qc_dir = batch_dir / f"{variant}_qc"
     targets = [
         raw_root,
         batch_dir / "manifest.json",
@@ -1590,7 +1639,7 @@ def command_export(args: argparse.Namespace) -> None:
         batch_dir / "alignment.csv",
     ]
     if make_derived:
-        targets.extend([der_root, batch_dir / "act_qc"])
+        targets.extend([der_root, qc_dir])
     existing = [str(p) for p in targets if p.exists()]
     if existing:
         raise ValueError(f"导出目标已存在，请先手动归档或更换 --batch-id：{', '.join(existing)}")
@@ -1616,7 +1665,7 @@ def command_export(args: argparse.Namespace) -> None:
     features = _dataset_features()
     tmp = Path(tempfile.mkdtemp(prefix=".export_tmp_", dir=batch_dir))
     tmp_raw = tmp / "dataset_raw"
-    tmp_der = tmp / "dataset_act"
+    tmp_der = tmp / der_root.name
     raw_ds = LeRobotDataset.create(
         repo_id=raw_dataset_id,
         fps=FPS,
@@ -1654,7 +1703,7 @@ def command_export(args: argparse.Namespace) -> None:
             stages = session.get("stages", {})
             if not _stages_complete(stages):
                 raise ValueError(f"{session['trial_id']} 阶段帧不全")
-            stage_values = [stages[k] for k in STAGE_KEYS]
+            stage_values = [stages[k] for k in _stage_keys(stages)]
             parse_stage_text(",".join(str(v) for v in stage_values), session["total_frames"])
             video_dir = Path(session["video_dir"])
             motion_path = Path(session["motion_log"])
@@ -1667,7 +1716,8 @@ def command_export(args: argparse.Namespace) -> None:
             errors = qc_episode(data["views"], data["motion"], rows, stages)["hard_errors"]
             if errors:
                 raise RuntimeError(f"{session['trial_id']} 重新质检未通过，不能导出。{errors}")
-            s_start, s_end = stages["S"], stages["E"]
+            s_start, s_end = stages["S"], stages[clip_end]
+            events = {key: stages[key] for key in _stage_keys(stages)}
 
             top_reader = VideoFrames(video_dir / "top.mp4")
             wrist_reader = VideoFrames(video_dir / "wrist.mp4")
@@ -1676,10 +1726,11 @@ def command_export(args: argparse.Namespace) -> None:
                     top_img = top_reader.get(row.top_frame)
                     wrist_img = wrist_reader.get(row.wrist_frame)
                     _add_dataset_frame(raw_ds, np, row, top_img, wrist_img, task)
-                raw_ds.save_episode()
             finally:
                 top_reader.close()
                 wrist_reader.close()
+            # 双摄在采集期并行。离线导出先关闭解码器，逐路编码，避免在多线程进程中 fork。
+            raw_ds.save_episode(parallel_encoding=False)
 
             clip_len = s_end - s_start + 1
             if make_derived:
@@ -1689,11 +1740,13 @@ def command_export(args: argparse.Namespace) -> None:
                     for row in rows[s_start : s_end + 1]:
                         top_img = top_reader.get(row.top_frame)
                         wrist_img = wrist_reader.get(row.wrist_frame)
-                        _add_dataset_frame(der_ds, np, row, top_img, wrist_img, task)
-                    der_ds.save_episode()
+                        _add_dataset_frame(
+                            der_ds, np, row, top_img, wrist_img, PICK_TASK if args.pick_only else task
+                        )
                 finally:
                     top_reader.close()
                     wrist_reader.close()
+                der_ds.save_episode(parallel_encoding=False)
 
             manifest_episodes.append(
                 {
@@ -1707,12 +1760,7 @@ def command_export(args: argparse.Namespace) -> None:
                     "box": session["box"],
                     "status": "合格",
                     "total_frames": len(rows),
-                    "S": s_start,
-                    "G": stages["G"],
-                    "L": stages["L"],
-                    "B": stages["B"],
-                    "R": stages["R"],
-                    "E": s_end,
+                    **events,
                 }
             )
             if make_derived:
@@ -1723,6 +1771,7 @@ def command_export(args: argparse.Namespace) -> None:
                         "split": split,
                         "source_dataset_id": raw_dataset_id,
                         "source_episode_index": raw_ep_idx,
+                        "clip_end": clip_end,
                         "dataset_from_index": derived_global,
                         "dataset_to_index": derived_global + clip_len,
                     }
@@ -1786,12 +1835,7 @@ def command_export(args: argparse.Namespace) -> None:
                     "trial_id": session["trial_id"],
                     "episode_index": raw_ep_idx,
                     "total_frames": len(rows),
-                    "S": s_start,
-                    "G": stages["G"],
-                    "L": stages["L"],
-                    "B": stages["B"],
-                    "R": stages["R"],
-                    "E": s_end,
+                    **events,
                     "cube": session["cube"],
                     "box": session["box"],
                     "video_id": session.get("video_id"),
@@ -1835,6 +1879,8 @@ def command_export(args: argparse.Namespace) -> None:
         "raw_dataset_id": raw_dataset_id,
         "derived_dataset_id": derived_dataset_id,
         "derived_root": str(der_root) if make_derived else None,
+        "clip_end": clip_end if make_derived else None,
+        "derived_task": (PICK_TASK if args.pick_only else task) if make_derived else None,
         "task_id": TASK_ID,
         "task": task,
         "source": "real",
@@ -1893,7 +1939,6 @@ def command_export(args: argparse.Namespace) -> None:
         writer.writerows(all_alignment)
 
     if make_derived:
-        qc_dir = batch_dir / "act_qc"
         qc_dir.mkdir(parents=True, exist_ok=True)
         (qc_dir / "manifest.json").write_text(
             json.dumps(
@@ -1933,8 +1978,8 @@ def command_export(args: argparse.Namespace) -> None:
                 import dataset_check
 
             report = dataset_check.audit(
-                json.loads((batch_dir / "act_qc/manifest.json").read_text(encoding="utf-8")),
-                batch_dir / "act_qc/frames.csv",
+                json.loads((qc_dir / "manifest.json").read_text(encoding="utf-8")),
+                qc_dir / "frames.csv",
                 chunk_size,
                 {derived_dataset_id: der_root},
             )
@@ -2049,7 +2094,12 @@ def _print_next_steps(out_root: Path, batch_id: str, trial_id: str, split: str) 
     print(shlex.join([*base, "annotate", *common, "--trial-id", trial_id]))
     print("# 查看批次质检结果")
     print(shlex.join([*base, "report", *common]))
-    print("# 人工确认合格后导出" + ("原始集和 ACT 集" if split in ("train", "val") else "原始集"))
+    if split in ("train", "val"):
+        print("# 补齐 H 并复核整批后导出抓取专项 S 至 H，与原整段导出二选一")
+        print(shlex.join([*base, "export", *common, "--pick-only"]))
+        print("# 仅需原整段 S 至 E 时选择此命令")
+    else:
+        print("# 人工确认合格后导出原始集")
     print(shlex.join([*base, "export", *common]))
 
 
@@ -2375,6 +2425,8 @@ def command_suggest(args: argparse.Namespace) -> None:
             )
         )
     if args.apply:
+        if session.get("stages", {}).get("H") is not None:
+            raise ValueError("已标注 H，请在 annotate 中复核七个阶段，避免候选覆盖人工交接点")
         result = _apply_stages(out_root, args.batch_id, args.trial_id, stages)
         print(
             f"已写入候选阶段帧，当前状态：{result['status']}；确认方块入框且无干预/碰撞后再执行 --mark 合格。"
@@ -2390,9 +2442,13 @@ def command_annotate(args: argparse.Namespace) -> None:
     stages: dict[str, int] | None = None
     if args.frames:
         stages = parse_stage_text(args.frames, session["total_frames"])
+    elif args.h_frame is not None:
+        if not _stages_complete(session["stages"]):
+            raise ValueError("补 H 前请先标全 S,G,L,B,R,E，或用 --frames 一次给出七帧")
+        stages = {**session["stages"], "H": args.h_frame}
     elif args.mark and _stages_complete(session.get("stages", {})):
         # 已标全阶段帧、仅改状态时不再弹标注窗口。
-        stages = {key: session["stages"][key] for key in STAGE_KEYS}
+        stages = session["stages"].copy()
     else:
         video_dir = Path(session["video_dir"])
         if not video_dir.is_dir():
@@ -2428,14 +2484,14 @@ def command_report(args: argparse.Namespace) -> None:
     print(
         f"{'试次':<8}{'用途':<11}{'布局':<8}{'状态':<8}{'帧数':>6}"
         f"{'主摄':>7}{'腕摄':>7}{'控制':>7}{'空窗':>5}{'写败':>5}"
-        f"{'年龄max':>9}{'时差max':>9}  阶段 S/G/L/B/R/E"
+        f"{'年龄max':>9}{'时差max':>9}  阶段 S/G/L/H/B/R/E"
     )
     for s in sessions:
         views = s["qc"]["stats"]["views"]
         align = s["qc"]["stats"]["alignment"]
         control = s["qc"]["stats"]["control"]
         stages = s.get("stages", {})
-        stage_text = "/".join("-" if stages.get(k) is None else str(stages[k]) for k in STAGE_KEYS)
+        stage_text = "/".join("-" if stages.get(k) is None else str(stages[k]) for k in PICK_STAGE_KEYS)
         print(
             f"{s['trial_id']:<8}{s.get('split', ''):<11}{s.get('cube', '') + '/' + s.get('box', ''):<8}"
             f"{s.get('status', ''):<8}{s.get('total_frames', 0):>6}"
@@ -2474,7 +2530,7 @@ def add_commands(parser: argparse.ArgumentParser) -> None:
         p.add_argument("--operator", help="示教员/操作员，缺省取系统用户")
         p.add_argument("--reviewer", default="", help="复核人")
         p.add_argument("--notes", default="", help="备注")
-        p.add_argument("--stages", help="阶段帧 S,G,L,B,R,E，录后已知时可一次给出")
+        p.add_argument("--stages", help="阶段帧 S,G,L,[H],B,R,E，录后已知时可一次给出")
         p.add_argument("--force", action="store_true", help="允许覆盖已存在的同编号试次记录")
 
     collect = sub.add_parser("collect", help="引导录制一条遥操数据并保存对齐记录")
@@ -2486,11 +2542,13 @@ def add_commands(parser: argparse.ArgumentParser) -> None:
     ingest.add_argument("--video-dir", required=True, help="video --teleop 生成的录像目录")
     ingest.add_argument("--motion-log", help="同次遥操 JSONL。旧录像没有 video_id 时需显式指定")
 
-    annotate = sub.add_parser("annotate", help="标注或修改阶段帧 S/G/L/B/R/E")
+    annotate = sub.add_parser("annotate", help="标注或修改阶段帧 S/G/L/[H]/B/R/E")
     annotate.add_argument("--output-root", default=str(Path.home() / "dualarmlab-data"))
     annotate.add_argument("--batch-id", type=_identifier, required=True)
     annotate.add_argument("--trial-id", type=_identifier, required=True)
-    annotate.add_argument("--frames", help="直接指定 S,G,L,B,R,E，跳过交互窗口")
+    points = annotate.add_mutually_exclusive_group()
+    points.add_argument("--frames", help="指定 S,G,L,H,B,R,E 或原六阶段 S,G,L,B,R,E，跳过交互窗口")
+    points.add_argument("--h-frame", type=int, help="给已标注的试次补 H，填抬稳后开始搬运前的最后一帧")
     annotate.add_argument(
         "--mark",
         choices=("合格", "待复核", "留档"),
@@ -2512,6 +2570,9 @@ def add_commands(parser: argparse.ArgumentParser) -> None:
     export.add_argument("--output-root", default=str(Path.home() / "dualarmlab-data"))
     export.add_argument("--batch-id", type=_identifier, required=True)
     export.add_argument("--chunk-size", type=int, help="ACT 动作窗口长度，缺省读 train_act.yaml")
+    export.add_argument(
+        "--pick-only", action="store_true", help="抓取专项，保留原片并将 train/val 裁为 S 至 H（含 H）"
+    )
 
 
 def run(args: argparse.Namespace) -> None:

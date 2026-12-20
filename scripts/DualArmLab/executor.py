@@ -26,13 +26,13 @@ if TYPE_CHECKING:
 if TYPE_CHECKING or __package__:
     from . import teleop_guard as guard
     from .gripper import GripperController
-    from .interface import FPS, HOVER_TRIAL_SPEEDS
+    from .interface import FPS, HOVER_TRIAL_SPEEDS, PICK_SPEEDS
     from .joints import JOINTS, joint_label
     from .motion_log import MotionLog
 else:
     import teleop_guard as guard
     from gripper import GripperController
-    from interface import FPS, HOVER_TRIAL_SPEEDS
+    from interface import FPS, HOVER_TRIAL_SPEEDS, PICK_SPEEDS
     from joints import JOINTS, joint_label
     from motion_log import MotionLog
 
@@ -62,8 +62,9 @@ class HoldTracking:
     slew_raw: dict[str, int]
 
     @classmethod
-    def for_trial(cls, bus: SerialMotorsBus, speed_deg_s: float) -> HoldTracking:
-        if not (0 < speed_deg_s <= HOVER_TRIAL_SPEEDS[1.0][0] or speed_deg_s == HOVER_TRIAL_SPEEDS[1.5][0]):
+    def for_trial(cls, bus: SerialMotorsBus, speed_deg_s: float, *, pick: bool = False) -> HoldTracking:
+        speeds = PICK_SPEEDS if pick else HOVER_TRIAL_SPEEDS
+        if not (0 < speed_deg_s <= speeds[1.0][0] or any(speed_deg_s == deg for deg, _ in speeds.values())):
             raise ValueError("试停轨迹速度超限")
         scales = {n: guard._counts_per_unit(bus, n) for n in JOINTS if n != "gripper"}
         return cls(
@@ -92,7 +93,7 @@ class Executor:
         bus: SerialMotorsBus,
         hold: dict[str, int],
         steps: dict[str, int] | None,
-        source: Literal["teleoperate", "replay", "rollout"],
+        source: Literal["teleoperate", "replay", "rollout", "pick"],
         log: MotionLog | None,
         *,
         tracking: HoldTracking | None = None,
@@ -107,7 +108,7 @@ class Executor:
         self.tracking = tracking
         self.first = True
         grip = bus.calibration["gripper"]
-        self.controller = GripperController(grip.range_min, grip.range_max)
+        self.controller = GripperController(grip.range_min, grip.range_max, pick=source == "pick")
 
     @contextmanager
     def cycle(self, start: float) -> Iterator[dict[str, object]]:
@@ -145,14 +146,16 @@ class Executor:
         targets = guard.convert_action(self.bus, desired, current, startup=self.first, trace=trace)
         # action 是从臂刻度对应的原始意图。与夹持调节后的 command 及写入结果分开。
         trace["action"] = _vector(guard._units(self.bus, targets))
-        adjusted = targets.copy()
-        adjusted["gripper"] = self.controller.command(
+        grip_goal = self.controller.command(
             request=targets["gripper"],
             previous=previous["gripper"],
             position=current["gripper"],
             current=obs.currents["gripper"],
             load=obs.loads["gripper"],
         )
+        # 接触证据矛盾时只给夹爪减压，其他关节不继续追踪下一条抓取请求。
+        adjusted = previous.copy() if self.controller.state == "闭合受阻" else targets.copy()
+        adjusted["gripper"] = grip_goal
         trace.update(
             j6_state=self.controller.state,
             j6_contact_raw=self.controller.contact_raw,
@@ -183,6 +186,20 @@ class Executor:
         )
         self.previous = goals
         self.first = False
+
+    def verify_goals(self, trace: dict[str, object]) -> None:
+        """Sync Write 没有应答。读取寄存器，验证所有关节的实际目标。"""
+        trace["goal_verified"] = False
+        confirmed = guard._read(self.bus, "Goal_Position")
+        trace["goal_readback_raw"] = confirmed
+        trace["t_goal_readback_ns"] = time.perf_counter_ns()
+        for name, expected in self.previous.items():
+            if confirmed[name] != expected:
+                raise RuntimeError(
+                    f"{joint_label(name)} 目标寄存器回读不一致，"
+                    f"下发 {expected}，回读 {confirmed[name]}，停止运动"
+                )
+        trace["goal_verified"] = True
 
 
 def _check_sequence(
@@ -309,17 +326,6 @@ def run_automatic(
                 if not holding:
                     arm.send_action(request, obs, now, trace)
                 if verify_goals:
-                    # Sync Write 没有应答。点动与悬停逐帧回读，失败立即退出保持上下文。
-                    trace["goal_verified"] = False
-                    confirmed = guard._read(bus, "Goal_Position")
-                    trace["goal_readback_raw"] = confirmed
-                    trace["t_goal_readback_ns"] = time.perf_counter_ns()
-                    for name, expected in arm.previous.items():
-                        if confirmed[name] != expected:
-                            raise RuntimeError(
-                                f"{joint_label(name)} 目标寄存器回读不一致，"
-                                f"下发 {expected}，回读 {confirmed[name]}，停止运动"
-                            )
-                    trace["goal_verified"] = True
+                    arm.verify_goals(trace)
             # 延迟时绝不补发一串过期动作。
             time.sleep(max(0.0, 1 / guard.MAX_FPS - (time.monotonic() - now)))

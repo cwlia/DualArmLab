@@ -156,8 +156,9 @@ def test_alignment_starts_on_first_usable_control(recording: tuple[Path, Path]) 
         collect.align_session(views, motion)
 
 
+@pytest.mark.parametrize("pick_only", [False, True])
 def test_train_export_and_replay(
-    recording: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    recording: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pick_only: bool
 ) -> None:
     av = pytest.importorskip("av")
     pytest.importorskip("datasets")
@@ -220,11 +221,125 @@ def test_train_export_and_replay(
         so101.main(["record", "export", *common, "--chunk-size", "3"])
     assert not (batch / "dataset_raw").exists()
     log.write_bytes(original)
-    so101.main(["record", "export", *common, "--chunk-size", "3"])
+    if pick_only:
+        with pytest.raises(SystemExit, match="缺少 H"):
+            so101.main(["record", "export", *common, "--pick-only"])
+        annotate = ["record", "annotate", *common, "--trial-id", "T01"]
+        with pytest.raises(SystemExit, match="L < H < B"):
+            so101.main([*annotate, "--h-frame", "5"])
+        so101.main([*annotate, "--h-frame", "4"])
+        so101.main([*annotate, "--mark", "合格"])
+    so101.main(["record", "export", *common, "--chunk-size", "3", *(["--pick-only"] if pick_only else [])])
     assert interface.dataset_info(batch / "dataset_raw")["total_frames"] == 12
-    actions = rollout.load_episode(batch / "dataset_act", 0)
-    assert len(actions) == 9
+    variant = "pick" if pick_only else "act"
+    actions = rollout.load_episode(batch / f"dataset_{variant}", 0)
+    assert len(actions) == (4 if pick_only else 9)
     assert list(actions[0].values()) == [2, 0, 0, 0, 0, 0]
-    assert list(actions[-1].values()) == [18, 0, 0, 0, 0, 0]
-    assert (batch / "act_qc/frames.csv").is_file()
+    assert list(actions[-1].values()) == [8 if pick_only else 18, 0, 0, 0, 0, 0]
+    assert (batch / f"{variant}_qc/frames.csv").is_file()
+    meta = json.loads((batch / "manifest.json").read_text())
+    assert meta["episodes"][0]["E"] == 9
+    if pick_only:
+        from scripts.DualArmLab.pick.evaluate import compare
+
+        assert meta["clip_end"] == "H"
+        assert meta["derived_task"] == interface.PICK_TASK
+        assert meta["episodes"][0]["H"] == 4
+        control = [json.loads(line) for line in (batch / "control.jsonl").read_text().splitlines()]
+        assert [row["frame_index"] for row in control if row["in_clip"]] == [1, 2, 3, 4]
+        assert not (batch / "dataset_act").exists()
+
+        def from_state(frame: dict[str, np.ndarray]) -> np.ndarray:
+            assert all(
+                frame[k].shape == interface.IMAGE_SHAPE and frame[k].dtype == np.uint8
+                for k in interface.IMAGE_KEYS
+            )
+            assert frame[interface.IMAGE_KEYS[1]].mean() > frame[interface.IMAGE_KEYS[0]].mean() + 80
+            return frame["observation.state"]
+
+        engine = Mock()
+        engine.get_action.side_effect = from_state
+        report = compare(engine, batch / "dataset_pick", 0, None)
+        assert report["frames"] == 4 and report["invalid"] == 0
+        assert report["mae"] == [0.0] * 5 + [31.0]
+        assert engine.reset.call_count == 2
+        with pytest.raises(ValueError, match="抓取专项"):
+            compare(engine, batch / "dataset_raw", 0, None)
     assert json.loads((batch / "sessions/T01/qc.json").read_text())["status"] == "合格"
+
+
+def test_pick_validation_uses_frame_weights_and_independent_resets(tmp_path: Path) -> None:
+    pytest.importorskip("av")
+    pytest.importorskip("datasets")
+    from lerobot.datasets.lerobot_dataset import LeRobotDataset
+    from scripts.DualArmLab import interface
+    from scripts.DualArmLab.pick.evaluate import compare_all
+
+    root = tmp_path / "two_episodes"
+    ds = LeRobotDataset.create(
+        repo_id="local/two_episodes",
+        root=root,
+        robot_type=interface.ROBOT_TYPE,
+        fps=interface.FPS,
+        features=collect._dataset_features(),
+        video_backend="pyav",
+    )
+    for episode, size in enumerate((3, 5)):
+        for i in range(size):
+            ds.add_frame(
+                {
+                    interface.IMAGE_KEYS[0]: np.full(interface.IMAGE_SHAPE, 20 + episode * 100 + i, np.uint8),
+                    interface.IMAGE_KEYS[1]: np.full(
+                        interface.IMAGE_SHAPE, 200 - episode * 100 - i, np.uint8
+                    ),
+                    "observation.state": np.array([episode, 0, 0, 0, 0, 0], np.float32),
+                    "action": np.array([episode, 0, 0, 0, 0, 8 * episode], np.float32),
+                    "task": interface.PICK_TASK,
+                }
+            )
+        ds.save_episode(parallel_encoding=False)
+    ds.finalize()
+    observed = []
+
+    def from_state(frame: dict[str, np.ndarray]) -> np.ndarray:
+        observed.append(int(frame["observation.state"][0]))
+        assert (frame[interface.IMAGE_KEYS[0]].mean() > 60) == bool(observed[-1])
+        return frame["observation.state"]
+
+    engine = Mock()
+    engine.get_action.side_effect = from_state
+    report = compare_all(engine, root, None)
+    assert report["frames"] == 8 and report["invalid"] == 0
+    assert [e["frames"] for e in report["episodes"]] == [3, 5]
+    assert observed == [0] * 3 + [1] * 5
+    assert report["mae"] == [0.0] * 5 + [5.0]
+    assert engine.reset.call_count == 4
+
+
+def test_pick_rejects_mixed_setups_and_identical_video_pairs(tmp_path: Path) -> None:
+    session = {
+        "trial_id": "T01",
+        "split": "train",
+        "status": "合格",
+        "config_id": "C01",
+        "calibration_id": "A",
+        "source_sha256": {"top.mp4": "a", "wrist.mp4": "b"},
+    }
+    with pytest.raises(ValueError, match="配置号"):
+        collect._check_pick_sources(tmp_path, [session, dict(session, config_id="C02")])
+    with pytest.raises(ValueError, match="同一对双摄"):
+        collect._check_pick_sources(tmp_path, [session, dict(session, trial_id="T02")])
+    comparison = tmp_path / "validation/sessions/V01.json"
+    comparison.parent.mkdir(parents=True)
+    comparison.write_text(json.dumps(dict(session, split="val", trial_id="V01")))
+    with pytest.raises(ValueError, match="训练和验证"):
+        collect._check_pick_sources(tmp_path, [session])
+    comparison.write_text(json.dumps(dict(session, split="val", trial_id="V01", status="留档")))
+    collect._check_pick_sources(tmp_path, [session])
+
+
+def test_optional_hold_frame() -> None:
+    assert collect.parse_stage_text("1,2,3,4,5,6,7") == dict(zip("SGLHBRE", range(1, 8), strict=True))
+    assert "H" not in collect.parse_stage_text("1,2,3,5,6,7")
+    with pytest.raises(ValueError, match="L < H < B"):
+        collect.parse_stage_text("1,2,3,2,5,6,7")

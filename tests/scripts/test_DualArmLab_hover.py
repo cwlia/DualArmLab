@@ -249,6 +249,36 @@ def memory_bus(tmp_path, monkeypatch):
     return follower, registers, raw, [state[n] for n in hover.JOINTS]
 
 
+def wrapped_bus(memory_bus, monkeypatch) -> Mock:
+    from scripts.DualArmLab import teleop_guard as guard, wrist_turns
+
+    follower, registers, _, _ = memory_bus
+    bus = follower.bus
+    monkeypatch.setattr(wrist_turns, "time", guard.time)
+    registers["Phase"] = dict.fromkeys(bus.motors, 12)
+
+    def reset(ids, *, retries):
+        assert retries == 0 and not any(registers["Torque_Enable"].values())
+        bus.sync_write.assert_not_called()
+        bus.enable_torque.assert_not_called()
+        for name, motor in bus.motors.items():
+            if motor.id in ids:
+                registers["Present_Position"][name] %= 4096
+        return {}
+
+    driver = SimpleNamespace(reset_turn_count=Mock(side_effect=reset), is_open=False)
+    monkeypatch.setattr(bus, "_bus", driver)
+    # 测试也可在锁文件对应的旧 rustypot 上运行。
+    definition = bus._definition
+    if not hasattr(definition("wrist_flex"), "supports_turn_count_reset"):
+        monkeypatch.setattr(
+            bus,
+            "_definition",
+            lambda n: SimpleNamespace(supports_turn_count_reset=True, register=definition(n).register),
+        )
+    return driver.reset_turn_count
+
+
 @pytest.fixture
 def servo_trial(arm, camera, memory_bus):
     from scripts.DualArmLab import teleop_guard
@@ -742,7 +772,7 @@ def test_session_locks_the_new_park_and_cube(arm, camera):
     np.testing.assert_allclose(path.tips_mm[-1].mean(0), cube.top_mm + [0, 0, 75], atol=0.05)
 
 
-@pytest.mark.parametrize("mode", ["preview", "cancel", "moved", "unstable", "execute", "return"])
+@pytest.mark.parametrize("mode", ["preview", "cancel", "moved", "unstable", "execute", "return", "wrapped"])
 def test_new_hover_session(arm, camera, memory_bus, tmp_path, monkeypatch, mode):
     """旧目标不参与新试次。只有本轮复拍一致且现场确认才运行，保持后卸力。"""
     from scripts.DualArmLab import devices
@@ -754,6 +784,10 @@ def test_new_hover_session(arm, camera, memory_bus, tmp_path, monkeypatch, mode)
     ticks = bus._unnormalize(dict(enumerate(rest, 1)))
     raw = {name: ticks[m.id] for name, m in bus.motors.items()}
     registers["Present_Position"] = raw.copy()
+    if mode == "wrapped":
+        reset = wrapped_bus(memory_bus, monkeypatch)
+        registers["Present_Position"]["wrist_flex"] += 4096
+    original = registers["Present_Position"].copy()
     camera.t_base_camera[:2, 3] = [0.283, -0.032]
     camera = replace(camera, intrinsics=replace(camera.intrinsics, source="real"), table_d_m=-0.0024)
     profile = (tmp_path, {"setup_id": "local"}, {}, "intrinsics")
@@ -795,7 +829,10 @@ def test_new_hover_session(arm, camera, memory_bus, tmp_path, monkeypatch, mode)
         saved = json.loads(index.read_text())
         assert saved["park_reference"] == "session_park"
         samples = Path(saved["park"]).read_text().splitlines()
-        assert len(samples) == 20 and all(json.loads(s)["follower_raw"] == raw for s in samples)
+        assert len(samples) == 20 and all(json.loads(s)["follower_raw"] == original for s in samples)
+        if mode == "wrapped":
+            reset.assert_not_called()
+            assert row["preview_raw"] == raw
         cube = hover.locate(camera, [cv2.imread(file) for file in saved["scene_images"]])
         robot = hover_plan.Arm(fk, hover_trial.TIPS, -6.2, trial_speed=trial_speed)
         return hover_trial.Trial(
@@ -824,8 +861,8 @@ def test_new_hover_session(arm, camera, memory_bus, tmp_path, monkeypatch, mode)
         hover_trial.run(args)
     assert json.loads(file.read_text()) == old
     assert not any(registers["Torque_Enable"].values())
-    assert take.call_count == (2 if mode in ("execute", "return", "moved") else 1)
-    if mode not in ("execute", "return"):
+    assert take.call_count == (2 if mode in ("execute", "return", "wrapped", "moved") else 1)
+    if mode not in ("execute", "return", "wrapped"):
         bus.sync_write.assert_not_called()
         bus.enable_torque.assert_not_called()
     else:
@@ -834,7 +871,14 @@ def test_new_hover_session(arm, camera, memory_bus, tmp_path, monkeypatch, mode)
         assert (preview["speed_deg_s"], preview["speed_mm_s"]) == (30, 75)
         rows = [json.loads(line) for line in next(folder.glob("replay*.jsonl")).read_text().splitlines()]
         assert preview["return_to_start"] == (mode == "return")
-        assert next(r for r in rows if r["event"] == "hover")["hold_at_target"] == (mode == "execute")
+        assert next(r for r in rows if r["event"] == "hover")["hold_at_target"] == (mode != "return")
+        if mode == "wrapped":
+            reset.assert_called_once_with([4], retries=0)
+            assert preview["wrist_turn_pending"]
+            assert (
+                next(r for r in rows if r["event"] == "wrist_turn_verified")["follower_raw"]["J4"]
+                == raw["wrist_flex"]
+            )
         if mode == "return":
             assert preview["seconds_to_final_pose"] > preview["outbound_seconds"] + 3
             assert preview["hover_pause_seconds"] == 3

@@ -46,7 +46,7 @@ class MotionLog:
     """Queue immutable snapshots without waiting on disk in the control loop."""
 
     def __init__(self, source: str = "teleop", *, directory: Path | None = None) -> None:
-        if source not in ("teleop", "replay", "rollout"):
+        if source not in ("teleop", "replay", "rollout", "pick"):
             raise ValueError("未知运动日志来源")
         self.source = source
         self.directory = directory

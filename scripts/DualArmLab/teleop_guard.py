@@ -50,6 +50,14 @@ class _PoseMismatchError(ValueError):
     """Only a start-pose difference may be retried during a read-only alignment check."""
 
 
+class PositionRangeError(ValueError):
+    """保留同一帧的六轴原值，供卸力启动时检查腕部圈数。"""
+
+    def __init__(self, message: str, raw: dict[str, int]) -> None:
+        super().__init__(message)
+        self.raw = raw
+
+
 @contextmanager
 def reserve_port(port: Path) -> Iterator[None]:
     """Reserve a Linux serial device before checking for external users with fuser."""
@@ -102,7 +110,8 @@ def read_status(bus: SerialMotorsBus, role: str, trace: dict[str, object] | None
         trace["j6_status"] = values["gripper"]
     for name, value in values.items():
         if value != 0:
-            raise ValueError(f"{role} {joint_label(name)} 的 Status 为 {value}，预期 0")
+            detail = "（夹爪负载过载）" if name == "gripper" and value & 32 else ""
+            raise ValueError(f"{role} {joint_label(name)} 的 Status 为 {value}，预期 0{detail}")
     return values
 
 
@@ -135,10 +144,15 @@ def _check_mode(bus: SerialMotorsBus, role: str) -> None:
 def _position_feedback(
     bus: SerialMotorsBus, *, follower: bool, trace: dict[str, object] | None = None
 ) -> dict[str, int]:
-    role = "从臂" if follower else "主臂"
     raw = _read(bus, "Present_Position")
     if trace is not None:
         trace["follower_raw" if follower else "leader_raw"] = raw
+    _check_position_ranges(bus, raw, follower=follower)
+    return raw
+
+
+def _check_position_ranges(bus: SerialMotorsBus, raw: dict[str, int], *, follower: bool) -> None:
+    role = "从臂" if follower else "主臂"
     # 先查原始值。LeRobot 对百分比会截断，先归一化会掩盖夹爪越界。
     for name, pos in raw.items():
         c = bus.calibration[name]
@@ -154,8 +168,7 @@ def _position_feedback(
             message = f"{role} {joint_label(name)} 实际位置 {pos} 超出 {low}–{high}"
             if name == "gripper":
                 message += f"（含反馈容差，校准范围 {c.range_min}–{c.range_max}）"
-            raise ValueError(message)
-    return raw
+            raise PositionRangeError(message, raw)
 
 
 def _positions(

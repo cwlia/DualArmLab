@@ -24,6 +24,10 @@
 # python scripts/DualArmLab/so101.py calibration-check --calibration-dir examples/DualArmLab/calibration
 # 主摄单块悬停，默认只读新一轮方块和停放关节。加 --execute 后输入 HOVER 才移动
 # python scripts/DualArmLab/so101.py hover
+# 多块抓放。demo 不打开设备，scan 只读主摄，preview 从当前停放姿态只读预演
+# python scripts/DualArmLab/so101.py pick demo --blocks 4 --scenario empty-once --retries 1
+# python scripts/DualArmLab/so101.py pick scan
+# python scripts/DualArmLab/so101.py pick preview --until place
 # 校准会写舵机和本机校准文件，仅在需要时选择对应的臂
 # python scripts/DualArmLab/so101.py calibrate leader
 # python scripts/DualArmLab/so101.py calibrate follower
@@ -52,10 +56,11 @@ from typing import TYPE_CHECKING
 import yaml
 
 if TYPE_CHECKING or __package__:
-    from . import manual_collect
+    from . import manual_collect, pick
     from .interface import HOVER_TRIAL_SPEEDS
 else:
     import manual_collect
+    import pick
     from interface import HOVER_TRIAL_SPEEDS
 
 
@@ -119,6 +124,9 @@ def build_parser() -> argparse.ArgumentParser:
     mode.add_argument("--save-start", type=Path, help="只读记录当前姿态为新起点，不覆盖已有文件")
     mode.add_argument(
         "--execute", action="store_true", help="输入 HOVER 或 START 执行，托稳后输入 RELEASE 卸力"
+    )
+    pick.add_commands(
+        command("pick", "多块选取、抓取交接、验抓和入框。仅 run --execute 可上力。", " demo --blocks 4")
     )
     pose = command(
         "pose",
@@ -342,6 +350,14 @@ def main(argv: list[str] | None = None, *, video_id: str | None = None) -> Path 
             else:
                 import pose
             pose.run(args)
+        elif args.action == "pick":
+            if __name__ == "__main__":
+                os.environ.update(HF_HUB_OFFLINE="1", HF_DATASETS_OFFLINE="1")
+            if not __package__:
+                sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+            from scripts.DualArmLab.pick import cli
+
+            cli.run(args)
         elif args.action == "hover":
             if args.save_start and (args.start or args.start_only or args.return_to_start):
                 parser.error("--save-start 只采集姿态，不能同时选择或前往起点")
@@ -456,7 +472,7 @@ def main(argv: list[str] | None = None, *, video_id: str | None = None) -> Path 
                 import devices
             devices.run(args, video_id=video_id)
     except KeyboardInterrupt:
-        if args.action in ("fk-check", "wrist-capture"):
+        if args.action in ("fk-check", "wrist-capture", "pick"):
             parser.exit(130, f"{args.action} 已中止。已保存的样本可离线复核。\n")
         if args.action != "pose" or not args.json:
             print("操作已中止。")

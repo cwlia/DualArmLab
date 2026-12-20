@@ -32,6 +32,7 @@ if TYPE_CHECKING:
     from lerobot.robots.so_follower import SO101Follower
 
     from .executor import Observation
+    from .wrist_turns import WristTurns
 
 
 @dataclass(frozen=True)
@@ -315,6 +316,7 @@ def _confirm_and_follow(
     start_only: bool = False,
     return_to_start: bool = False,
     log_directory: Path | None = None,
+    turns: WristTurns | None = None,
 ) -> None:
     """入口先完成各自标定与路线预检。两种模式共用现场确认、复拍和反馈保护。"""
     from . import executor, teleop_guard
@@ -466,6 +468,8 @@ def _confirm_and_follow(
             target_mm=path.tips_mm[-1].mean(axis=0).tolist(),
             outbound_frames=len(path.outbound),
         )
+        if turns is not None:
+            turns.recover(follower.bus, raw, log)
         executor.run_automatic(
             follower,
             log,
