@@ -174,7 +174,7 @@ def open_follower(cfg: RecordConfig) -> Iterator[SO101Follower]:
             follower.bus.disconnect(disable_torque=False)
 
 
-def run(args: argparse.Namespace) -> None:
+def run(args: argparse.Namespace, *, video_id: str | None = None) -> None:
     """只在检查、校准和遥操作时加载设备和配置。"""
     cfg = load_config()
     paired = args.action in ("preflight", "teleoperate")
@@ -185,7 +185,9 @@ def run(args: argparse.Namespace) -> None:
     with ExitStack() as reserved:
         if paired:
             fps, caps = load_teleop_settings()
-        log = reserved.enter_context(MotionLog().session()) if args.action == "teleoperate" else None
+        log = None
+        if args.action == "teleoperate":
+            log = reserved.enter_context(MotionLog().session(video_id=video_id))
         for role in roles:
             arm = one_arm(cfg, role)
             port = Path(arm.device.port)

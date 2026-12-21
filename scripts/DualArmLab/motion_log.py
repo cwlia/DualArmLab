@@ -46,7 +46,7 @@ class MotionLog:
     """Queue immutable snapshots without waiting on disk in the control loop."""
 
     def __init__(self, source: str = "teleop", *, directory: Path | None = None) -> None:
-        if source not in ("teleop", "replay", "rollout"):
+        if source not in ("teleop", "replay", "rollout", "pick"):
             raise ValueError("未知运动日志来源")
         self.source = source
         self.directory = directory
@@ -93,7 +93,7 @@ class MotionLog:
                 print(f"本机运动日志写入失败，记录不完整。{exc}", file=sys.stderr)
 
     @contextmanager
-    def session(self) -> Iterator["MotionLog"]:
+    def session(self, *, video_id: str | None = None) -> Iterator["MotionLog"]:
         """Open before connecting, drain only after the caller has released the arms."""
         stream = _new_file(self.source) if self.directory is None else _new_file(self.source, self.directory)
         try:
@@ -105,6 +105,7 @@ class MotionLog:
                 self.event(
                     "start",
                     source=self.source,
+                    **({"video_id": video_id} if video_id else {}),
                     units="J1-J5 degrees, J6 percent, *_raw counts",
                     feedback="从臂 J1–J6，current_raw 电流原值，load_raw 负载原值，status 状态码",
                 )

@@ -16,6 +16,7 @@ import yaml
 BASE = "base_link"
 TOOL = "gripper_frame_link"
 VERSION = 1
+MAX_STATIC_SPREAD_DEG = 0.5  # 手动定点时每个转轴的峰峰值上限，不代表定位精度。
 
 
 def read_yaml(path: Path) -> dict[str, Any]:

@@ -48,11 +48,16 @@ pytestmark = [pytest.mark.dataset, pytest.mark.hardware]
         (so101, "probe"),
         (so101, "calibrate"),
         (so101, "preflight"),
+        (so101, "hover"),
         (so101, "pose"),
+        (so101, "fk-check"),
+        (so101, "wrist-capture"),
+        (so101, "wrist-solve"),
         (so101, "calibrate-tcp"),
         (so101, "calibration-check"),
         (so101, "teleoperate"),
         (so101, "video"),
+        (so101, "record"),
         (so101, "replay"),
         (so101, "train"),
         (so101, "rollout"),
@@ -78,6 +83,77 @@ def test_cli_help_before_config(
     assert stopped.value.code == 0
     config.assert_not_called()
     assert f"python scripts/DualArmLab/{script} {command}" in capsys.readouterr().out
+
+
+def test_hover_cli_starts_new_session_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    run = Mock(return_value=SimpleNamespace(returncode=0))
+    monkeypatch.setattr(so101.subprocess, "run", run)
+    module = [so101.sys.executable, "-m", "scripts.DualArmLab.hover_trial", "--resample"]
+    so101.main(["hover"])
+    assert run.call_args.args[0] == [*module, "1.5", "--round", "1"]
+    so101.main(["hover", "--speed", "1", "--execute"])
+    assert run.call_args.args[0] == [*module, "1.0", "--round", "1", "--execute"]
+    for invalid in ("2", "nan", "-1"):
+        with pytest.raises(SystemExit):
+            so101.main(["hover", "--speed", invalid])
+    assert run.call_count == 2
+
+
+def test_hover_named_start_and_start_only(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    run = Mock(return_value=SimpleNamespace(returncode=0))
+    monkeypatch.setattr(so101.subprocess, "run", run)
+    file = str(tmp_path / "new.jsonl")
+    so101.main(["hover", "--save-start", file])
+    assert run.call_args.args[0][-2:] == ["--save-start", file]
+    so101.main(["hover", "--start-only", "--start", file, "--execute"])
+    assert run.call_args.args[0][-4:] == ["--start-only", "--start", file, "--execute"]
+    so101.main(["hover", "--return-to-start", "--start", file, "--execute"])
+    assert run.call_args.args[0][-4:] == ["--return-to-start", "--start", file, "--execute"]
+    so101.main(["hover", "--return-to-start"])
+    assert run.call_args.args[0][-1] == "--return-to-start"
+    with pytest.raises(SystemExit):
+        so101.main(["hover", "--start-only", "--return-to-start"])
+    for args in (["--execute"], ["--start-only"], ["--return-to-start"], ["--start", file]):
+        with pytest.raises(SystemExit):
+            so101.main(["hover", "--save-start", file, *args])
+    assert run.call_count == 4
+
+
+def test_wrist_cli_routes_to_visual_module(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    run = Mock(return_value=SimpleNamespace(returncode=0))
+    monkeypatch.setattr(so101.subprocess, "run", run)
+    module = [so101.sys.executable, "-m", "scripts.DualArmLab.calibration.handeye"]
+    shared = ["--round", "1", "--session", "W01"]
+    so101.main(["wrist-capture", *shared])
+    assert run.call_args.args[0] == [*module, "collect", *shared, "--gui"]
+    so101.main(["wrist-capture", *shared, "--no-preview", "--calibration-id", "top-007"])
+    assert run.call_args.args[0] == [*module, "collect", *shared, "--calibration-id", "top-007"]
+    directory = tmp_path / "腕摄 01"
+    source = ["--round", "1", "--pairs-dir", str(directory), "--calibration-id", "top-007"]
+    so101.main(["wrist-solve", *source])
+    assert run.call_args.args[0] == [*module, "solve", *source]
+    assert run.call_args.kwargs["cwd"] == Path(so101.__file__).resolve().parents[2]
+    run.return_value.returncode = 2
+    with pytest.raises(SystemExit) as stopped:
+        so101.main(["wrist-solve", *shared, "--calibration-id", "top-007"])
+    assert stopped.value.code == 2
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        ["wrist-capture", "--round", "1"],
+        ["wrist-capture", "--session", "W01"],
+        ["wrist-capture", "--round", "1", "--session", "W01", "--report", "."],
+        ["wrist-solve", "--round", "1", "--session", "W01", "--pairs-dir", ".", "--calibration-id", "top"],
+    ],
+)
+def test_bad_wrist_args_never_start_capture(options: list[str], monkeypatch: pytest.MonkeyPatch) -> None:
+    run = Mock(side_effect=AssertionError("不应打开设备或启动采集"))
+    monkeypatch.setattr(so101.subprocess, "run", run)
+    with pytest.raises(SystemExit):
+        so101.main(options)
+    run.assert_not_called()
 
 
 def test_torque_cli_default_and_actions() -> None:
@@ -528,6 +604,7 @@ def test_pose_read_only(
         row = json.loads(capsys.readouterr().out)
         assert row["source"] == "follower" and row["arm_id"] == follower.config.id
         assert row["t_state_ns"] > 0 and len(row["servo_calibration_sha256"]) == 64
+        assert row["t_position_read_start_ns"] <= row["t_state_ns"] and row["follower_raw"]["J4"] == 2000
         assert row["state"] == [0, 0, 0, 0, 0, 50]
         assert row["T_base_tcp"] is None and row["T_base_probe"] is None
     assert not cli_dir.exists()
@@ -572,6 +649,21 @@ def test_collect_pivot_then_probe_with_same_follower(
         np.array(sample["T_base_probe"])[:3, 3], [0.30011, -0.05331, 0.08926], atol=0.001
     )
     assert sample["tool_offset_id"] and sample["T_base_tcp"] is None
+    # A different fixture point at zero arm angles, with the same 40% probe opening.
+    bus.registers["Present_Position"] = dict.fromkeys(bus.motors, 2000)
+    bus.registers["Present_Position"]["gripper"] = 1800
+    target = tmp_path / "targets.csv"
+    target.write_text(
+        "point_id,reference_method,reference_x_mm,reference_y_mm,reference_z_mm\nA,jig,403.3615,-1.8607,223.3760\n"
+    )
+    monkeypatch.setattr("builtins.input", lambda: "")
+    samples = tmp_path / "probe_check.jsonl"
+    common = ["--probe", str(out), "--json", "--max-error-mm", "1"]
+    so101.main(["fk-check", "--collect", str(target), "--output", str(samples), *common])
+    report = json.loads(capsys.readouterr().out)
+    assert report["max_error"] < 1 and report["within_limit"] and report["unit"] == "mm"
+    so101.main(["fk-check", "--samples", str(samples), *common])
+    assert report == json.loads(capsys.readouterr().out)
     monkeypatch.setattr(devices, "calibration_path", lambda arm: fixture)
     with pytest.raises(SystemExit, match="1"):
         so101.main(["pose", "--tcp", str(out)])
@@ -580,7 +672,7 @@ def test_collect_pivot_then_probe_with_same_follower(
     bus.sync_write.assert_not_called()
     bus.disable_torque.assert_not_called()
     bus.enable_torque.assert_not_called()
-    assert bus.disconnect.call_count == 3
+    assert bus.disconnect.call_count == 4
     assert all(call.kwargs == {"disable_torque": False} for call in bus.disconnect.call_args_list)
 
 
@@ -1098,6 +1190,15 @@ def test_j6_contact_keeps_arm_targets_and_honors_fault(
     assert rows[5]["J6 下发刻度"] == "1980" and rows[5]["限步关节"] == ""
     assert rows[8]["J6 电流调节量（刻度）"] == "5" and rows[8]["J6 下发刻度"] == "1985"
     assert rows[9]["发送结果"] == "未发送" and not rows[9]["J6 下发刻度"]
+
+
+def test_teleop_video_id(pair: tuple, cli_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(teleop_guard.time, "sleep", Mock(side_effect=KeyboardInterrupt))
+    video_id = "2026-12-19_10-00-00_000000"
+    so101.main(["teleoperate"], video_id=video_id)
+    path = next(cli_dir.glob("teleop_*.jsonl"))
+    start = json.loads(path.read_text(encoding="utf-8").splitlines()[0])
+    assert (start["event"], start["source"], start["video_id"]) == ("start", "teleop", video_id)
 
 
 def test_teleop_unique_logs(pair: tuple, cli_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1845,3 +1946,151 @@ def test_rollout_cli_uses_live_views_only_after_warmup(
             assert row["action_sent"] == [0, 0, 0, 0, 0, 50]
             assert row["policy_state_ns"] == 2_010_000_000
             assert row["top_ns"] == row["wrist_ns"] == 2_000_000_000
+
+
+def test_fk_check_collects_angles_then_reopens_offline(
+    pair: tuple,
+    cli_dir: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    pytest.importorskip("placo")
+    angles = tmp_path / "angles.csv"
+    out = tmp_path / "measures.jsonl"
+    angles.write_text("point_id,reference_method,j4_ref_deg\nleft,jig,-15\ncenter,jig,0\nright,jig,15\n")
+    bus = pair[1].bus
+    ticks = iter([1829, 2000, 2171])
+
+    def place() -> str:
+        bus.registers["Present_Position"]["wrist_flex"] = next(ticks)
+        return ""
+
+    monkeypatch.setattr("builtins.input", place)
+    args = ["fk-check", "--collect", str(angles), "--output", str(out), "--json"]
+    so101.main(args)
+    collected = json.loads(capsys.readouterr().out)
+    assert collected["count"] == 3 and collected["slope"] == pytest.approx(1, abs=0.005)
+    so101.main(["fk-check", "--samples", str(out), "--json"])
+    assert collected == json.loads(capsys.readouterr().out)
+    with pytest.raises(SystemExit, match="1"):
+        so101.main(args)
+    assert "禁止覆盖" in capsys.readouterr().err
+    bus.connect.assert_called_once()
+    bus.sync_write.assert_not_called()
+    bus.disable_torque.assert_not_called()
+    bus.enable_torque.assert_not_called()
+    bus.disconnect.assert_called_once_with(disable_torque=False)
+    pair[0].bus.connect.assert_not_called()
+
+
+@pytest.mark.parametrize("fault", ["none", "torque", "status", "disconnect", "cancel", "interrupt"])
+def test_wrist_cli_static_round_trip_no_robot_writes(
+    pair: tuple,
+    cli_dir: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    fault: str,
+) -> None:
+    pytest.importorskip("placo")
+    from scripts.DualArmLab import pose, record_video, wrist_capture, wrist_pairs
+
+    leader, follower = pair
+    bus = follower.bus
+    directory = tmp_path / "wrist"
+    clock = SimpleNamespace(ns=10**9)
+    camera = Mock(frame_lock=Lock(), latest_frame=np.full((480, 640, 3), [3, 47, 121], np.uint8))
+    device = Mock(return_value=camera)
+    record_counts = []
+
+    def tick() -> int:
+        clock.ns += 1_000_000
+        camera.latest_timestamp = (clock.ns - 12_000_000) / 1e9
+        return clock.ns
+
+    def pause(seconds: float) -> None:
+        clock.ns += round(seconds * 1e9)
+        if fault == "disconnect":
+            camera.latest_timestamp = None
+            raise OSError("serial lost")
+
+    fake_time = SimpleNamespace(perf_counter=lambda: clock.ns / 1e9, perf_counter_ns=tick, sleep=pause)
+    monkeypatch.setattr(pose, "time", fake_time)
+    monkeypatch.setattr(wrist_capture, "time", fake_time)
+    monkeypatch.setattr(record_video, "OpenCVCamera", device)
+    monkeypatch.setattr(Path, "resolve", lambda p: Path("/dev/video9") if "Sonix" in p.name else p)
+    bus.calibration["wrist_flex"].range_max = 3400
+
+    def advance(_: str) -> str:
+        idx = len(record_counts)
+        assert idx < 6
+        record_counts.append(idx)
+        if fault == "status":
+            bus.registers["Status"]["wrist_flex"] = 2
+        if fault == "cancel" and idx == 1:
+            return "done"
+        if fault == "interrupt" and idx == 1:
+            raise KeyboardInterrupt
+        reg = bus.registers["Present_Position"]
+        # First posture outside the URDF but inside the simulated servo calibration.
+        reg["wrist_flex"] = 3300 if idx == 0 and fault == "none" else 2200 + (idx % 2) * 180
+        reg["wrist_roll"] = 2000 + (idx // 2) * 260
+        return ""
+
+    monkeypatch.setattr("builtins.input", advance)
+    if fault == "torque":
+        bus.registers["Torque_Enable"]["wrist_flex"] = 1
+    args = [
+        "wrist-capture",
+        "--count",
+        "4",
+        "--no-preview",
+        "--camera-id",
+        "bench-w",
+        "--board-id",
+        "five",
+        "--output-dir",
+        str(directory),
+    ]
+    if fault == "none":
+        so101.main(args)
+        output = capsys.readouterr().out
+        assert "J4 超出模型范围" in output and "拟合 3" in output and "留出 1" in output
+        assert len(record_counts) == 5 and len(list(directory.glob("*.png"))) == 4
+        rows = wrist_pairs.read_pairs(directory)
+        assert rows[0]["camera_id"] == "bench-w" and rows[0]["board_id"] == "five"
+        assert rows[-1]["split"] == "validation"
+        fk = pose.FollowerFK()
+        for row in rows:
+            assert abs(row["delta_ms"]) <= 4 and row["source"] == "follower"
+            assert row["t_state_ns"] >= row["t_position_read_start_ns"]
+            assert row["T_base_tcp"] is None and row["T_base_probe"] is None
+            np.testing.assert_allclose(row["T_base_tool"], fk.compute(row["state"])["T_base_tool"])
+        so101.main(["wrist-capture", "--report", str(directory)])
+        with pytest.raises(SystemExit, match="1"):
+            so101.main(args)
+        assert "禁止覆盖" in capsys.readouterr().err
+    else:
+        with pytest.raises(SystemExit) as error:
+            so101.main(args)
+        assert error.value.code == (130 if fault == "interrupt" else 1)
+        interrupted = fault in ("cancel", "interrupt")
+        assert len(list(directory.glob("*.png"))) == (1 if interrupted else 0)
+        if interrupted:
+            assert len(wrist_pairs.read_pairs(directory)) == 1
+            with pytest.raises(ValueError, match="不完整"):
+                wrist_pairs.report(directory)
+    if fault == "torque":
+        device.assert_not_called()
+    else:
+        device.assert_called_once()
+        assert device.call_args.args[0].index_or_path == 9
+        camera.async_read.assert_called_once_with(timeout_ms=6000)
+        camera.disconnect.assert_called_once()
+    leader.bus.connect.assert_not_called()
+    bus.connect.assert_called_once()
+    bus.sync_write.assert_not_called()
+    bus.enable_torque.assert_not_called()
+    bus.disable_torque.assert_not_called()
+    bus.disconnect.assert_called_once_with(disable_torque=False)

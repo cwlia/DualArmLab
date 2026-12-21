@@ -10,6 +10,7 @@ import cv2 as cv
 import numpy as np
 
 from . import core, visual
+from .preview_text import PreviewText, preview_size
 
 TARGETS = (
     ("中部偏左", 182, 248),
@@ -182,29 +183,35 @@ class Monitor:
         self.detector = cv.createLineSegmentDetector(cv.LSD_REFINE_STD)
         self.last = 0.0
         self.printed = False
-        self.ready = False
         self.frozen = None
         win.title("DualArmLab   ·   C01   |   主摄多位置验证")
         win.configure(bg=BG)
         win.protocol("WM_DELETE_WINDOW", win.quit)
-        self.scale = min(1.75, (win.winfo_screenwidth() - 446) / 640, (win.winfo_screenheight() - 235) / 480)
-        self.scale = max(0.8, self.scale)
-        self.w = round(640 * self.scale)
-        self.h = round(480 * self.scale)
+        win.grid_columnconfigure(0, weight=1)
+        win.grid_rowconfigure(1, weight=1)
+        win.minsize(840, 530)
+        pixels = max(12, min(25, win.winfo_screenwidth() // 80, win.winfo_screenheight() // 52))
+        win.geometry(f"{70 * pixels}x{max(530, 42 * pixels)}")
+        self.text = PreviewText(win, pixels)
+        self.w, self.h, self.scale = 640, 480, 1.0
 
         def label(parent, text="", size=11, color=TEXT, bold=False, bg=BG):
-            return tk.Label(
+            widget = tk.Label(
                 parent,
                 text=text,
                 bg=bg,
                 fg=color,
                 anchor="w",
                 justify="left",
-                font=("Noto Sans CJK SC", size, "bold" if bold else "normal"),
+                bd=0,
+                padx=0,
+                pady=0,
             )
+            self.text.style(widget, size, bold)
+            return widget
 
         def button(parent, text, command, bg=PANEL):
-            return tk.Button(
+            widget = tk.Button(
                 parent,
                 text=text,
                 fg=TEXT,
@@ -212,12 +219,14 @@ class Monitor:
                 activebackground="#2d5677",
                 activeforeground=TEXT,
                 relief="flat",
-                bd=0,
-                padx=11,
-                pady=7,
-                font=("Noto Sans CJK SC", 11, "bold"),
+                bd=6,
+                padx=5,
+                pady=1,
+                highlightbackground=BG,
                 command=command,
             )
+            self.text.style(widget, 11, True)
+            return widget
 
         label(win, "C01    /    主摄多位置验证      ·      640 × 480", 14, TEXT, True).grid(
             row=0, column=0, sticky="w", padx=16, pady=9
@@ -225,15 +234,20 @@ class Monitor:
         label(win, "仅视觉测量    ·    未验收    ·    不控制机械臂", 11, GOLD).grid(
             row=0, column=1, sticky="w"
         )
-        self.canvas = tk.Canvas(win, width=self.w, height=self.h, bg=PANEL, highlightthickness=0)
-        self.canvas.grid(row=1, column=0, padx=(16, 12), sticky="n")
+        # Center the canvas itself so the letterbox margins never receive camera clicks.
+        self.viewport = tk.Frame(win, bg="#080e18")
+        self.viewport.grid(row=1, column=0, padx=(16, 12), sticky="nsew")
+        self.canvas = tk.Canvas(self.viewport, bg=PANEL, bd=0, highlightthickness=0)
+        self.canvas.place(relx=0.5, rely=0.5, anchor="center", width=self.w, height=self.h)
         self.canvas.bind("<Button-1>", self.click)
         self.image_id = self.canvas.create_image(0, 0, anchor="nw")
-        side = tk.Frame(win, bg=PANEL, padx=15, pady=8)
-        side.grid(row=1, column=1, padx=(0, 16), sticky="nsew")
+        self.target = label(self.canvas, "", 11, GOLD, True)
+        self.side = tk.Frame(win, bg=PANEL, width=22 * pixels + 24, padx=12, pady=8)
+        self.side.grid(row=1, column=1, padx=(0, 16), sticky="nsew")
+        self.side.pack_propagate(False)
 
         def section(text="", size=11, color=TEXT, bold=False):
-            widget = label(side, text, size, color, bold, PANEL)
+            widget = label(self.side, text, size, color, bold, PANEL)
             widget.pack(fill="x", pady=1)
             return widget
 
@@ -244,22 +258,34 @@ class Monitor:
         self.cube = section("", 11, BLOCK, True)
         self.box = section("", 11, RIM, True)
         section("Q03 参考坐标   ·   高度预设   ·   位姿待复核", 10, MUTED)
-        section("点位           视觉       尺量       绝对差  / mm", 10, TEXT, True)
+        table = tk.Frame(self.side, bg=PANEL)
+        table.pack(fill="x", pady=5)
+        columns = (("点位", 6), ("视觉", 5), ("尺量", 5), ("绝对差/mm", 6))
+        for col, (title, weight) in enumerate(columns):
+            table.grid_columnconfigure(col, weight=weight, uniform="data")
+            label(table, title, 10, TEXT, True, PANEL).grid(row=0, column=col, sticky="ew", pady=2)
         self.rows = []
-        for i in range(5):
-            row = section("", 10, MUTED)
-            row.configure(cursor="hand2")
-            row.bind("<Button-1>", lambda _, j=i: self.reference(j))
-            self.rows.append(row)
+        for i in range(len(TARGETS)):
+            cells = []
+            for col in range(len(columns)):
+                cell = label(table, "", 10, MUTED, False, PANEL)
+                cell.grid(row=i + 1, column=col, sticky="ew", pady=1)
+                cell.configure(cursor="hand2")
+                cell.bind("<Button-1>", lambda _, j=i: self.reference(j))
+                cells.append(cell)
+            self.rows.append(cells)
         self.result = section("", 10, GOLD)
-        section("点已保存的行可补填水平尺量值", 10, MUTED)
+        section("点击已保存的行，补填水平尺量值", 10, MUTED)
         self.hint = label(win, "准备主摄…", 12, GOLD, True)
         self.hint.grid(row=2, column=0, columnspan=2, sticky="w", padx=16, pady=6)
         controls = tk.Frame(win, bg=BG)
         controls.grid(row=3, column=0, columnspan=2, sticky="w", padx=16, pady=(0, 12))
         self.save_button = button(controls, "保存本点   S", self.save, "#007765")
         self.save_button.pack(side="left")
-        self.save_button.configure(state="disabled")
+        # Tk stipples disabled images, making small Chinese characters illegible.
+        self.inactive = label(self.save_button, self.save_button.cget("text"), 11, MUTED, True, PANEL)
+        self.inactive.configure(anchor="center")
+        self._set_ready(False)
         for title, cmd in [
             ("填上次尺量   M", lambda: self.reference(len(self.records) - 1)),
             ("重采上一点   U", self.undo),
@@ -277,34 +303,42 @@ class Monitor:
             ("Escape", win.quit),
         ]:
             win.bind("<Key-" + key + ">", lambda _, fn=cmd: fn())
+        win.bind("<Configure>", self.resize)
         self.refresh()
         print("本次保存目录", self.directory, flush=True)
 
+    def resize(self, event) -> None:
+        if event.widget is self.win:
+            pixels = max(12, min(30, event.width // 70, event.height // 42))
+            if pixels != self.text.pixels:
+                self.side.configure(width=22 * pixels + 24)
+                self.text.resize(pixels)
+
     def refresh(self) -> None:
         n = len(self.records)
-        self.title.config(text=f"{n + 1} / 5    {TARGETS[n][0]}" if n < 5 else "已保存 5 / 5  ·  核对尺量")
+        self.text.set(self.title, f"{n + 1} / 5    {TARGETS[n][0]}" if n < 5 else "已保存 5 / 5  ·  核对尺量")
         errors = []
         for i, (name, _, _) in enumerate(TARGETS):
-            row = self.rows[i]
-            prefix = f"{i + 1}  {name}" + ("       " if i else "")
             if i >= n:
-                row.config(
-                    text=prefix + ("    ← 当前" if i == n else "    ·    待采"), fg=GOLD if i == n else MUTED
+                values = ("当前" if i == n else "待采", "", "")
+                color = GOLD if i == n else MUTED
+            else:
+                r = self.records[i]
+                err = r.get("abs_error_mm")
+                values = (
+                    f"{r['xy_mm']:.1f}",
+                    "待填" if err is None else f"{r['reference_mm']:.1f}",
+                    "" if err is None else f"{err:.1f}",
                 )
-                continue
-            r = self.records[i]
-            err = r.get("abs_error_mm")
-            suffix = "      待填" if err is None else f"     {r['reference_mm']:.1f}      {err:.1f}"
-            row.config(
-                text=f"{prefix}    {r['xy_mm']:.1f}" + suffix,
-                fg=GOLD if err is not None and err > 5 else TEXT,
-            )
-            if err is not None:
-                errors.append(err)
+                color = GOLD if err is not None and err > 5 else TEXT
+                if err is not None:
+                    errors.append(err)
+            for cell, value in zip(self.rows[i], (f"{i + 1}  {name}", *values), strict=True):
+                self.text.set(cell, value, color)
         msg = f"已尺量 {len(errors)}/5"
         if errors:
             msg += f"    最大差 {max(errors):.1f} mm"
-        self.result.config(text=msg)
+        self.text.set(self.result, msg)
 
     def persist(self, records: list) -> None:
         self.directory.mkdir(parents=True, exist_ok=True)
@@ -318,29 +352,61 @@ class Monitor:
         self.refresh()
 
     def reference(self, i: int) -> None:
+        import tkinter as tk
         from tkinter import simpledialog
 
         if not 0 <= i < len(self.records):
             return
         r = self.records[i]
-        ref = simpledialog.askfloat(
-            "录入独立尺量",
-            r["region"] + "  ·  两中心在桌面投影的水平间距（mm）\n请保持尺子水平，不量斜距。没有读数请取消。",
-            parent=self.win,
-            minvalue=0.1,
-            maxvalue=2000,
-            initialvalue=r.get("reference_mm"),
-        )
-        if ref is not None and np.isfinite(ref):
+        pixels = self.text.pixels
+
+        class DistanceDialog(simpledialog.Dialog):
+            def body(self, master: tk.Frame) -> tk.Entry:
+                self.text = PreviewText(master, pixels)
+                prompt = (
+                    r["region"]
+                    + "  ·  两中心在桌面投影的水平间距（mm）\n请保持尺子水平，不量斜距。没有读数请取消。"
+                )
+                self.prompt = tk.Label(master, text=prompt, justify="left", fg=TEXT, bg=BG, padx=12, pady=8)
+                self.text.style(self.prompt, 11, False)
+                self.prompt.pack(fill="x")
+                self.entry = tk.Entry(master, font=("Sans", -pixels))
+                self.entry.pack(fill="x", pady=6)
+                if r.get("reference_mm") is not None:
+                    self.entry.insert(0, str(r["reference_mm"]))
+                    self.entry.select_range(0, "end")
+                return self.entry
+
+            def validate(self) -> bool:
+                try:
+                    value = float(self.entry.get())
+                except ValueError:
+                    value = None
+                if value is None or not 0.1 <= value <= 2000:
+                    self.text.set(self.prompt, "请填写 0.1 到 2000 之间的水平距离（mm）", GOLD)
+                    return False
+                self.result = value
+                return True
+
+        ref = DistanceDialog(self.win, "录入独立尺量").result
+        if ref is not None:
             records = self.records.copy()
             records[i] = dict(r, reference_mm=ref, abs_error_mm=abs(ref - r["xy_mm"]))
             self.persist(records)
         self.reset()
 
+    def _set_ready(self, ready: bool) -> None:
+        self.ready = ready
+        self.save_button.config(state="normal" if ready else "disabled")
+        if ready:
+            self.inactive.place_forget()
+        else:
+            self.inactive.place(relwidth=1, relheight=1, bordermode="outside")
+
     def reset(self) -> None:
         self.buf.clear()
-        self.ready = False
-        self.save_button.config(state="disabled")
+        if self.ready:
+            self._set_ready(False)
 
     def undo(self) -> None:
         if self.records:
@@ -386,6 +452,8 @@ class Monitor:
     def click(self, event) -> None:
         if self.guide is not None or self.frozen is None:
             return
+        if not (0 <= event.x < self.w and 0 <= event.y < self.h):
+            return
         self.clicked.append([event.x / self.scale, event.y / self.scale])
         if len(self.clicked) == 4:
             q = np.array(self.clicked)
@@ -397,8 +465,15 @@ class Monitor:
     def paint(self, frame: np.ndarray) -> None:
         import tkinter as tk
 
+        size = preview_size(self.viewport.winfo_width(), self.viewport.winfo_height())
+        if size != (self.w, self.h):
+            self.w, self.h = size
+            self.scale = self.w / 640
+            self.canvas.place_configure(width=self.w, height=self.h)
         view = cv.resize(frame, (self.w, self.h), interpolation=cv.INTER_LINEAR)
-        self.photo = tk.PhotoImage(data=cv.imencode(".ppm", view)[1].tobytes(), format="PPM")
+        self.photo = tk.PhotoImage(
+            master=self.canvas, data=cv.imencode(".ppm", view)[1].tobytes(), format="PPM"
+        )
         self.canvas.itemconfig(self.image_id, image=self.photo)
         self.canvas.delete("overlay")
 
@@ -408,10 +483,10 @@ class Monitor:
 
     def annotate(self, outline, value, label, name: str, color: str, h: int) -> None:
         if value is None:
-            label.config(text=f"{name}    Z = {h} mm\n等待识别")
+            self.text.set(label, f"{name}    Z = {h} mm\n等待识别")
             return
         u, v, x, y, z = value
-        label.config(text=f"{name}    X {x:.1f}    Y {y:.1f}    Z {z:.0f}\n像素    ({u:.1f},  {v:.1f})")
+        self.text.set(label, f"{name}    X {x:.1f}    Y {y:.1f}    Z {z:.0f}\n像素    ({u:.1f},  {v:.1f})")
         self.canvas.create_polygon(
             *(outline * self.scale).ravel(), fill="", outline=color, width=2, tags="overlay"
         )
@@ -427,14 +502,10 @@ class Monitor:
             _, x, y = TARGETS[idx]
             goal = np.array([x, y])
             self.circle(goal, RADIUS * self.scale, GOLD, dash=(9, 6))
-            self.canvas.create_text(
-                x * self.scale,
-                (y - RADIUS) * self.scale - 14,
-                text=f"{idx + 1}   {TARGETS[idx][0]}",
-                font=("Noto Sans CJK SC", 11, "bold"),
-                fill=BG,
-                tags="overlay",
-            )
+            self.text.set(self.target, f" {idx + 1}   {TARGETS[idx][0]} ")
+            self.target.place(x=x * self.scale, y=(y - RADIUS) * self.scale - 5, anchor="s")
+        else:
+            self.target.place_forget()
         rim, candidates, values = (
             (None, [], None)
             if self.guide is None
@@ -451,14 +522,14 @@ class Monitor:
                 tags="overlay",
             )
             xy, slant = distances(np.array(values))
-            self.distance.config(text=f"{xy:.1f}")
-            self.detail.config(text=f"斜距 {slant:.1f} mm    ·    高差 22 mm")
+            self.text.set(self.distance, f"{xy:.1f}")
+            self.text.set(self.detail, f"斜距 {slant:.1f} mm    ·    高差 22 mm")
             if not self.printed:
                 print("双目标识别成功", np.round(values, 1).tolist(), "水平距离", round(xy, 1), flush=True)
                 self.printed = True
         else:
-            self.distance.config(text="—")
-            self.detail.config(text="等待两处中心")
+            self.text.set(self.distance, "—")
+            self.text.set(self.detail, "等待两处中心")
         self.annotate(rim, box, self.box, "盒口", RIM, 42)
         self.annotate(candidates[0] if block is not None else None, block, self.cube, "方块", BLOCK, 20)
         if self.guide is None:
@@ -487,16 +558,17 @@ class Monitor:
             self.buf.append((np.array(values), frame.copy()))
             while len(self.buf) > 1 and spread(np.stack([p for p, _ in self.buf])) > 2.0:
                 self.buf.popleft()
-            self.ready = len(self.buf) == COUNT
-            self.save_button.config(state="normal" if self.ready else "disabled")
+            ready = len(self.buf) == COUNT
+            if self.ready != ready:
+                self._set_ready(ready)
             if self.ready:
                 msg = "已稳定 12 帧    ·    确认绿框贴合方块顶面、蓝框贴合盒口，手已移开，再按 S 保存"
             else:
                 msg = f"保持静止    ·    稳定帧 {len(self.buf)} / {COUNT}"
-            self.hint.config(text=msg, fg=BLOCK if self.ready else GOLD)
+            self.text.set(self.hint, msg, fg=BLOCK if self.ready else GOLD)
             return
         self.reset()
-        self.hint.config(text=msg, fg=GOLD)
+        self.text.set(self.hint, msg, fg=GOLD)
 
     def tick(self) -> None:
         try:
@@ -504,10 +576,11 @@ class Monitor:
         except (ValueError, RuntimeError, cv.error, OSError) as exc:
             self.reset()
             self.canvas.delete("overlay")
+            self.target.place_forget()
             self.canvas.itemconfig(self.image_id, image="")
             for widget in (self.distance, self.cube, self.box, self.detail):
-                widget.config(text="—")
-            self.hint.config(text=f"采集已停，请退出并检查主摄。{exc}", fg=GOLD)
+                self.text.set(widget, "—")
+            self.text.set(self.hint, f"采集已停，请退出并检查主摄。{exc}", fg=GOLD)
             print("采集停止", exc, flush=True)
             return
         self.win.after(35, self.tick)
@@ -527,12 +600,12 @@ def main() -> None:
         guide = core.numeric(args.rim, (8,)).reshape(4, 2)
         visual.corner_center(guide, intr)
     cv.setNumThreads(2)
-    with visual.stream(setup, intr) as (read, _):
+    with visual.stream(setup, intr) as (read, ident):
         win = tk.Tk()
         try:
             monitor = Monitor(win, read, folder, intr, pose, guide)
             monitor.tick()
-            print("主摄已启动", setup["camera_device"], monitor.hint.cget("text"), flush=True)
+            print("主摄已启动", ident["selected_path"], monitor.hint.cget("text"), flush=True)
             win.mainloop()
         finally:
             win.destroy()

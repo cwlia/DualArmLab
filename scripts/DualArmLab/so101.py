@@ -15,9 +15,19 @@
 # python scripts/DualArmLab/so101.py preflight --watch
 # 从臂只读位姿。--state 为离线关节角样例，无此参数时默认读从臂一次
 # python scripts/DualArmLab/so101.py pose --state 10 -15 20 45 30 50 --json
+# J4 与 FK 独立测量核对、腕摄原图与从臂位姿静态配对。现场操作均只读从臂
+# python scripts/DualArmLab/so101.py fk-check --help
+# python scripts/DualArmLab/so101.py wrist-capture --help
+# python scripts/DualArmLab/so101.py wrist-solve --help
 # 工具偏移拟合与主摄标定核对，交接格式见 docs/DualArmLab/视觉标定与机械臂交接.md
 # python scripts/DualArmLab/so101.py calibrate-tcp --help
 # python scripts/DualArmLab/so101.py calibration-check --calibration-dir examples/DualArmLab/calibration
+# 主摄单块悬停，默认只读新一轮方块和停放关节。加 --execute 后输入 HOVER 才移动
+# python scripts/DualArmLab/so101.py hover
+# 多块抓放。demo 不打开设备，scan 只读主摄，preview 从当前停放姿态只读预演
+# python scripts/DualArmLab/so101.py pick demo --blocks 4 --scenario empty-once --retries 1
+# python scripts/DualArmLab/so101.py pick scan
+# python scripts/DualArmLab/so101.py pick preview --until place
 # 校准会写舵机和本机校准文件，仅在需要时选择对应的臂
 # python scripts/DualArmLab/so101.py calibrate leader
 # python scripts/DualArmLab/so101.py calibrate follower
@@ -26,6 +36,9 @@
 # 日志  ~/dualarmlab-logs/teleop/，每次遥操作按启动时间保存中文摘要、运动明细和原始 JSONL
 # 双摄限时录像，不启动机械臂。测速、联动和真机执行见 docs/DualArmLab/运行与联调.md
 # python scripts/DualArmLab/so101.py video --seconds 60
+# 人工示教。check 只读，collect 需双摄就绪并在终端确认才启动真机遥操
+# python scripts/DualArmLab/so101.py record check
+# python scripts/DualArmLab/so101.py record collect --split pilot --cube P1 --box B1
 # 离线质检、回读、检查训练参数、加载本地 ACT 模型。替换为本机数据集和模型目录。
 # python scripts/DualArmLab/so101.py dataset-check --manifest ~/data/qc.json --frames ~/data/frames.csv
 # python scripts/DualArmLab/so101.py replay --root ~/data/demo --episode 0
@@ -36,10 +49,19 @@
 import argparse
 import os
 import subprocess
+import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import yaml
+
+if TYPE_CHECKING or __package__:
+    from . import manual_collect, pick
+    from .interface import HOVER_TRIAL_SPEEDS
+else:
+    import manual_collect
+    import pick
+    from interface import HOVER_TRIAL_SPEEDS
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -78,6 +100,34 @@ def build_parser() -> argparse.ArgumentParser:
         sub.add_argument("role", choices=("leader", "follower"), help="leader 主臂，follower 从臂")
     preflight = command("preflight", "只读比对两臂姿态、舵机校准和目标范围，不启动力矩。", " --watch")
     preflight.add_argument("--watch", action="store_true", help="只读显示未对齐的关节，最多 45 秒")
+    hover = command(
+        "hover",
+        "主摄定位一个 20 mm 黑方块。保持当前夹爪开度，经示教起点悬停，可选自动回到起点。默认只读。",
+        " --execute",
+    )
+    hover.add_argument("--round", type=int, default=1, help="主摄内参轮次，默认 1")
+    hover.add_argument(
+        "--measurements", type=Path, help="同机实测索引，默认 ~/Work/DualArmLab/data/hover_trial.json"
+    )
+    hover.add_argument(
+        "--speed",
+        type=float,
+        choices=tuple(HOVER_TRIAL_SPEEDS),
+        default=1.5,
+        help="默认 1.5 倍（30°/秒、75 mm/秒），1 倍为 20°/秒、50 mm/秒",
+    )
+    route = hover.add_mutually_exclusive_group()
+    route.add_argument("--start-only", action="store_true", help="只到示教起点并保持，仍核对方块净空")
+    route.add_argument("--return-to-start", action="store_true", help="悬停 3 秒后返回本次示教起点并保持")
+    hover.add_argument("--start", type=Path, help="本轮使用 --save-start 另存的起点文件")
+    mode = hover.add_mutually_exclusive_group()
+    mode.add_argument("--save-start", type=Path, help="只读记录当前姿态为新起点，不覆盖已有文件")
+    mode.add_argument(
+        "--execute", action="store_true", help="输入 HOVER 或 START 执行，托稳后输入 RELEASE 卸力"
+    )
+    pick.add_commands(
+        command("pick", "多块选取、抓取交接、验抓和入框。仅 run --execute 可上力。", " demo --blocks 4")
+    )
     pose = command(
         "pose",
         "默认只读从臂一次，输出底座系工具位姿。不给舵机写指令，不打开相机。",
@@ -90,6 +140,57 @@ def build_parser() -> argparse.ArgumentParser:
     pose.add_argument("--seq", type=int, help="只取运动日志中指定的 seq")
     pose.add_argument("--tcp", type=Path, help="显式使用 calibrate-tcp 导出的探针或夹持中心偏移 YAML")
     pose.add_argument("--json", action="store_true", help="每帧一行 JSON，矩阵平移以米为单位")
+
+    fk = command(
+        "fk-check",
+        "检查 J4 模型范围或独立量具实测误差。仅 --collect 只读已卸力的从臂，不连接相机。",
+        " --motion-log ~/dualarmlab-logs/teleop/本次日志.jsonl",
+    )
+    inputs = fk.add_mutually_exclusive_group(required=True)
+    inputs.add_argument("--motion-log", type=Path, help="离线统计单份运动 JSONL 的 J4 和模型越界区间")
+    inputs.add_argument("--collect", type=Path, metavar="CSV", help="按独立参考点表逐行提示，回车只读采样")
+    inputs.add_argument("--samples", type=Path, help="离线复算 --collect 保存的 JSONL")
+    fk.add_argument("--probe", type=Path, help="核对 XYZ 时提供同批 calibrate-tcp --kind probe 文件")
+    fk.add_argument("--output", type=Path, help="--collect 的新 JSONL 文件，默认保存到本机 C01 目录")
+    fk.add_argument("--max-error-deg", type=float, help="独立 J4 参考角最大绝对误差上限（度）")
+    fk.add_argument("--max-error-mm", type=float, help="独立探针参考点最大三维误差上限（毫米）")
+    fk.add_argument("--json", action="store_true", help="输出可复核的 JSON 报告")
+
+    wrist = command(
+        "wrist-capture",
+        "只读已卸力的从臂和腕摄。使用视觉组内参轮次在线识板，或手填机位和板号独立采集。"
+        "新会话中仅 J4 越界时单独存诊断，不计入正式组。--report 只读文件。",
+        " --round 1 --session W01",
+    )
+    wrist.add_argument("--round", type=int, help="视觉组腕摄内参轮次，配合 --session 使用")
+    wrist.add_argument("--session", help="固定板会话名，沿用视觉组的采集目录和进度")
+    wrist.add_argument("--output-dir", type=Path, help="新的采集目录，默认在本机标定目录下按时间创建")
+    wrist.add_argument("--calibration-id", help="主摄交接批次。独立采集默认 C01，视觉组会话可在求解时指定")
+    wrist.add_argument("--camera-id", help="腕摄机位标识，和 wrist_intrinsics.yaml 一致")
+    wrist.add_argument("--board-id", help="固定标定板版号，须与视觉组的板点表一致")
+    wrist.add_argument("--count", type=int, default=25, help="独立采集组数，默认 25（20 组拟合、5 组留出）")
+    wrist.add_argument(
+        "--max-skew-ms", type=float, default=20, help="最近实测状态与图像的最大时差，默认 20 ms"
+    )
+    wrist.add_argument("--no-preview", action="store_true", help="关闭预览，在终端回车采样")
+    wrist.add_argument("--report", type=Path, metavar="DIR", help="离线复核会话目录的正式配对和 J4 诊断")
+
+    solve = command(
+        "wrist-solve",
+        "用视觉组腕摄内参和已保存的配对离线求解 T_tool_wrist，不打开相机或串口。",
+        ' --round 1 --session W01 --calibration-id "$BATCH"',
+    )
+    solve.add_argument("--round", type=int, required=True, help="视觉组腕摄内参轮次")
+    source = solve.add_mutually_exclusive_group(required=True)
+    source.add_argument("--session", help="同轮固定板会话名")
+    source.add_argument(
+        "--pairs-dir", type=Path, help="包含 pairs.jsonl 和原图的采集目录，也可读取旧 P01 布局"
+    )
+    solve.add_argument("--calibration-id", required=True, help="同批主摄交接文件中的 calibration_id")
+    for sub in (pose, solve):
+        sub.add_argument(
+            "--j3-offset-deg", type=float, help="诊断用，模型 J3 = 反馈 + 偏差（度），不改变实测值与限位"
+        )
 
     tcp = command(
         "calibrate-tcp",
@@ -139,6 +240,9 @@ def build_parser() -> argparse.ArgumentParser:
         "起始偏差可能引起快速运动。"
         "执行前支撑从臂并远离运动范围，Ctrl+C 停止并请求卸力。"
         "逐帧记录从臂 J1–J6 的电流、负载和状态码。中文摘要、运动明细和原始日志自动保存到 ~/dualarmlab-logs/teleop/",
+    )
+    manual_collect.add_commands(
+        command("record", "人工示教检查、采集、导入、标注、质检和导出。只有 collect 启动真机。", " check")
     )
     video = command("video", "双摄独立录像或测速。默认不启动机械臂。", " --seconds 60")
     video.add_argument("--no-preview", action="store_true", help="不打开预览窗口")
@@ -195,7 +299,45 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: list[str] | None = None) -> None:
+def _handeye(args: argparse.Namespace) -> None:
+    """保留视觉组模块入口。直接运行 so101.py 时也从仓库根目录加载同一套标定代码。"""
+    collect = args.action == "wrist-capture"
+    if collect:
+        if args.round is None or not args.session:
+            raise ValueError("视觉组采集需同时填写 --round 和 --session")
+        if (
+            args.report
+            or args.camera_id
+            or args.board_id
+            or args.output_dir
+            or args.count != 25
+            or args.max_skew_ms != 20
+        ):
+            raise ValueError("视觉组会话使用本轮相机与板配置，独立采集参数或 --report 请单独使用")
+    cmd = [
+        sys.executable,
+        "-m",
+        "scripts.DualArmLab.calibration.handeye",
+        "collect" if collect else "solve",
+        "--round",
+        str(args.round),
+    ]
+    if args.session is not None:
+        cmd.extend(["--session", args.session])
+    else:
+        cmd.extend(["--pairs-dir", str(args.pairs_dir.expanduser().resolve())])
+    if args.calibration_id is not None:
+        cmd.extend(["--calibration-id", args.calibration_id])
+    if not collect and args.j3_offset_deg is not None:
+        cmd.extend(["--j3-offset-deg", str(args.j3_offset_deg)])
+    if collect and not args.no_preview:
+        cmd.append("--gui")
+    result = subprocess.run(cmd, cwd=Path(__file__).resolve().parents[2], check=False)
+    if result.returncode:
+        raise SystemExit(result.returncode)
+
+
+def main(argv: list[str] | None = None, *, video_id: str | None = None) -> Path | None:
     """先解析参数，再按命令加载依赖。"""
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -208,12 +350,73 @@ def main(argv: list[str] | None = None) -> None:
             else:
                 import pose
             pose.run(args)
+        elif args.action == "pick":
+            if __name__ == "__main__":
+                os.environ.update(HF_HUB_OFFLINE="1", HF_DATASETS_OFFLINE="1")
+            if not __package__:
+                sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+            from scripts.DualArmLab.pick import cli
+
+            cli.run(args)
+        elif args.action == "hover":
+            if args.save_start and (args.start or args.start_only or args.return_to_start):
+                parser.error("--save-start 只采集姿态，不能同时选择或前往起点")
+            # 和视觉标定入口一样，从项目根目录加载包，保留现场终端输入。
+            cmd = [
+                sys.executable,
+                "-m",
+                "scripts.DualArmLab.hover_trial",
+                "--resample",
+                str(args.speed),
+                "--round",
+                str(args.round),
+            ]
+            if args.measurements is not None:
+                cmd.extend(["--measurements", str(args.measurements.expanduser().resolve())])
+            if args.start_only:
+                cmd.append("--start-only")
+            if args.return_to_start:
+                cmd.append("--return-to-start")
+            if args.start:
+                cmd.extend(["--start", str(args.start.expanduser().resolve())])
+            if args.save_start:
+                cmd.extend(["--save-start", str(args.save_start.expanduser().resolve())])
+            if args.execute:
+                cmd.append("--execute")
+            root = Path(__file__).resolve().parents[2]
+            if __name__ == "__main__":
+                # 现场终端只保留控臂进程，Ctrl+C 直接走执行器的卸力清理。
+                os.chdir(root)
+                os.execv(sys.executable, cmd)
+            result = subprocess.run(cmd, cwd=root, check=False)
+            if result.returncode:
+                raise SystemExit(result.returncode)
+        elif args.action == "fk-check":
+            if TYPE_CHECKING or __package__:
+                from . import fk_check
+            else:
+                import fk_check
+            fk_check.run(args)
+        elif args.action == "wrist-solve" or (
+            args.action == "wrist-capture" and (args.round is not None or args.session is not None)
+        ):
+            _handeye(args)
+        elif args.action == "wrist-capture":
+            if args.calibration_id is None:
+                args.calibration_id = "C01"
+            if TYPE_CHECKING or __package__:
+                from . import wrist_capture
+            else:
+                import wrist_capture
+            wrist_capture.run(args)
         elif args.action == "calibration-check":
             if TYPE_CHECKING or __package__:
                 from . import calibration_check
             else:
                 import calibration_check
             calibration_check.run(args)
+        elif args.action == "record":
+            manual_collect.run(args)
         elif args.action == "video":
             if args.report:
                 if args.teleop or args.measure_only or args.seconds is not None or args.no_preview:
@@ -234,7 +437,7 @@ def main(argv: list[str] | None = None) -> None:
                 from . import record_video
             else:
                 import record_video
-            record_video.run(args)
+            return record_video.run(args)
         elif args.action == "dataset-check":
             if TYPE_CHECKING or __package__:
                 from . import dataset_check
@@ -267,8 +470,10 @@ def main(argv: list[str] | None = None) -> None:
                 from . import devices
             else:
                 import devices
-            devices.run(args)
+            devices.run(args, video_id=video_id)
     except KeyboardInterrupt:
+        if args.action in ("fk-check", "wrist-capture", "pick"):
+            parser.exit(130, f"{args.action} 已中止。已保存的样本可离线复核。\n")
         if args.action != "pose" or not args.json:
             print("操作已中止。")
     except (OSError, EOFError, ValueError, RuntimeError, subprocess.TimeoutExpired, yaml.YAMLError) as exc:

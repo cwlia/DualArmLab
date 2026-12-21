@@ -1,0 +1,338 @@
+"""规划时把 J6 物理开度与接触后的闭合请求分开。坐标均为 base_link 下的 mm。"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Literal
+
+import numpy as np
+
+from ..hover_trial import TABLE_Z, TRIAL_GAP_MM
+from ..hover_vision import SIDE_MM, Cube
+from ..interface import FPS
+from .scene import Scene, distance
+
+if TYPE_CHECKING:
+    from ..hover_plan import Arm
+
+Until = Literal["hover", "grasp", "place"]
+S = TABLE_Z + SIDE_MM + TRIAL_GAP_MM
+# 抓取区与持物横移区的最低指尖高度均由实测反馈复核。
+PICK_Z = TABLE_Z + 12
+TRANSFER_Z = TABLE_Z + 94
+OPEN = 20.0
+GRIP = 10.0
+MIN_GAP = 48.0
+
+
+@dataclass(frozen=True)
+class Path:
+    """每行是一条 30 Hz 绝对请求。held 时末列表示夹住后的物理开度，只供几何计算。"""
+
+    phase: str
+    q: np.ndarray
+    held: bool = False
+
+    @property
+    def end(self) -> np.ndarray:
+        return self.q[-1]
+
+
+@dataclass(frozen=True)
+class Route:
+    """审阅和预检完整路线。H 后用实际夹持开度及最后指令重算后半程。"""
+
+    target: Cube
+    score: float
+    approach: list[Path]
+    pick: list[Path]
+    place: list[Path]
+    slot: np.ndarray | None
+    j3_offset_deg: float
+
+    @property
+    def paths(self) -> list[Path]:
+        return self.approach + self.pick + self.place
+
+
+@dataclass(frozen=True)
+class Transfer:
+    """H 处复核的投放点。保留几何目标供 B 对中，实际下发的路径另含关节补偿。"""
+
+    slot: np.ndarray
+    reference: list[Path]
+    commands: list[Path]
+
+
+def rank(scene: Scene, start_xy: np.ndarray) -> list[tuple[Cube, float, float]]:
+    """隔离度、拟合误差、离底座转轴的距离和搬运距离。最后还须通过全路径 IK。"""
+    order = []
+    for c in scene.outside:
+        xy = c.top_mm[:2]
+        space = min((distance(c, b) for b in scene.outside if b is not c), default=math.inf)
+        space = min(space, -scene.rim_clearance(xy))
+        radial = np.linalg.norm(xy - [38.8353, 0])
+        cost = np.linalg.norm(xy - start_xy)
+        if scene.rim is not None:
+            cost += np.linalg.norm(xy - scene.rim.xy.mean(axis=0))
+        score = (
+            0.4 * min(space / 100, 1)
+            + 0.25 * max(0, 1 - c.fit_px / 1.25)
+            + 0.2 * max(0, 1 - abs(radial - 215) / 160)
+            + 0.15 * max(0, 1 - cost / 650)
+        )
+        order.append((c, float(score), float(space)))
+    return sorted(order, key=lambda item: (-item[1], *item[0].pixel))
+
+
+def _jaw(q: np.ndarray, opening: float) -> np.ndarray:
+    n = max(2, math.ceil(abs(q[5] - opening) * FPS / 16))
+    rows = np.tile(q, (n + 1, 1))
+    rows[:, 5] = np.linspace(q[5], opening, n + 1)
+    return rows
+
+
+class Planner:
+    """复用悬停的六轴几何、转腕路径、速度和同机舵机范围。"""
+
+    def __init__(self, arm: Arm, ready: np.ndarray, opening: float = OPEN) -> None:
+        if not 16 <= opening <= 26:
+            raise ValueError("本抓取工位预张开度需在 16 至 26%")
+        self.arm = arm
+        self.ready = ready.copy()
+        self.opening = opening
+
+    def _line(self, q: np.ndarray, end: np.ndarray, pitches: tuple[float, ...]) -> np.ndarray:
+        for pitch in pitches:
+            try:
+                return self.arm.segment(q, end, pitch - self.arm.offset)
+            except ValueError as exc:
+                reason = str(exc)
+        raise ValueError(f"逆解失败，终点 {end.round(1)} mm。{reason}")
+
+    def check(self, route: list[Path], scene: Scene, target: Cube) -> None:
+        """逐帧检查指尖、桌面、白框及其它方块，不以端点可达代替整段可达。"""
+        previous = None
+        for path in route:
+            if previous is not None and not np.allclose(path.q[0], previous, atol=1e-5):
+                raise ValueError(f"{path.phase} 路线衔接不连续")
+            previous = path.end
+            entering = path.phase in ("ready", "open", "S", "home")
+            tips = np.stack(
+                [
+                    self.arm.forward(
+                        q, require_down=not entering, entry_cube=target.top_mm if entering else None
+                    )
+                    for q in path.q
+                ]
+            )
+            if len(path.q) > 1:
+                self.arm.check_speed(path.q, tips.mean(axis=1))
+            low = tips[:, :, 2].min(axis=1) - TABLE_Z
+            xy = tips[:, :, :2]
+            if path.phase != "ready" and low.min() < 5:
+                raise ValueError(f"{path.phase} 指尖过低")
+            if path.phase in ("B", "H") and low.min() < 75:
+                raise ValueError("持物横移净空不足")
+            for other in scene.outside:
+                if other is target and not entering:
+                    continue
+                near = np.linalg.norm(xy - other.top_mm[:2], axis=2).min(axis=1) < 29
+                if np.any(low[near] < SIDE_MM + 10):
+                    raise ValueError(f"{path.phase} 可能碰到其它方块")
+            for rim in scene.rims:
+                near = np.flatnonzero(low < rim.height_mm + 9)
+                if any(rim.clearance(p) > -16 for pair in tips[near] for p in pair):
+                    raise ValueError(f"{path.phase} 指尖与框沿净空不足")
+
+    def approach(self, state: np.ndarray, target: Cube, contact_z: float | None) -> list[Path]:
+        start = self.ready.copy()
+        start[5] = state[5]
+        entry = self.arm.to_start(state, start, target.top_mm, contact_z_mm=contact_z, reorient=True)
+        opening = _jaw(start, self.opening)
+        # 远处目标在 64° 不可达时逐度尝试，给悬停对中尽量多留俯仰余量。
+        for pitch in (78, 74, 70, 67, 64, 63, 62, 61):
+            try:
+                plan = self.arm.plan(
+                    opening[-1], target.top_mm, pitch_deg=pitch, gap_mm=TRIAL_GAP_MM, allow_high_start=True
+                )
+                plan.check_cube(target.top_mm)
+                if np.max(abs(plan.outbound[:, 3])) > 90 or plan.outbound[:, 2].min() < -36:
+                    raise ValueError("接近段 J3 或 J4 超出原试停范围")
+                return [Path("ready", entry.outbound), Path("open", opening), Path("S", plan.outbound)]
+            except ValueError as exc:
+                reason = str(exc)
+        raise ValueError(f"无法到达 S。{reason}")
+
+    def recheck(self, scene: Scene, fresh: Scene, route: Route, until: Until) -> Scene:
+        """投放复核框位。悬停和抓取只按已见框沿复核张爪空间和整段路线。"""
+        if until == "place":
+            scene.check(fresh)
+            return scene
+        scene, fresh = scene.share_obstacle(fresh)
+        aligned = scene.check(fresh)
+        if scene.rim is not None:
+            if -scene.rim_clearance(route.target.top_mm) < MIN_GAP:
+                raise ValueError("复拍发现目标在框内或距框边过近，张爪空间不足")
+            target = aligned[scene.number(route.target) - 1]
+            if -scene.rim_clearance(target.top_mm) < MIN_GAP:
+                raise ValueError("复拍目标距框边过近，张爪空间不足")
+            self.check(route.paths, scene, route.target)
+        return scene
+
+    def pick(self, start: np.ndarray, target: Cube) -> list[Path]:
+        """几何替身。对准下降，补偿单侧活动指闭合时的中点位移，再直抬。"""
+        centre = np.r_[target.top_mm[:2], PICK_Z]
+        down = self._line(start, centre, (88, 85, 82, 78, 74, 70))
+        close = _jaw(down[-1], GRIP)
+        pitch = sum(down[-1, 1:4])
+        for i in range(1, len(close)):
+            q = close[i - 1].copy()
+            q[5] = close[i, 5]
+            close[i] = self.arm.solve(q, centre, pitch)
+        return [Path("down", down), Path("G", close), self.lift(close[-1])]
+
+    def lift(self, q: np.ndarray) -> Path:
+        """保持实际开度和指尖中点 XY，避免带物横拖。"""
+        end = self.arm.forward(q).mean(axis=0)
+        end[2] = TRANSFER_Z
+        return Path("L", self._line(q, end, (78, 74, 70, 66, 62, 82)), held=True)
+
+    def home(self, start: np.ndarray, target: Cube) -> Path:
+        """只从已抬起、已松开的空爪回到示教起点。"""
+        end = self.ready.copy()
+        end[5] = start[5]
+        path = self.arm.to_start(start, end, target.top_mm, reorient=True)
+        return Path("home", path.outbound)
+
+    def place(self, start: np.ndarray, scene: Scene, target: Cube, slot: np.ndarray) -> list[Path]:
+        """从 H 交接点出发。下降至框沿上方再张爪，避免未知框底高度的碰撞。"""
+        if not scene.rim or scene.rim.clearance(slot) < 20:
+            raise ValueError("框口内无有效释放点")
+        if any(np.linalg.norm(c.top_mm[:2] - slot) < 31 for c in scene.inside):
+            raise ValueError("投放点已被占用")
+        carry = self._line(start, np.r_[slot, TRANSFER_Z], (78, 74, 70, 66, 62))
+        drop_z = TABLE_Z + scene.rim.height_mm + 18
+        down = self._line(carry[-1], np.r_[slot, drop_z], (82, 78, 74, 70, 66, 62))
+        release = _jaw(down[-1], self.opening)
+        retreat = self.lift(release[-1])
+        paths = [
+            Path("B", carry, True),
+            Path("lower", down, True),
+            Path("R", release),
+            Path("E", retreat.q),
+            self.home(retreat.end, target),
+        ]
+        self.check(paths, scene, target)
+        return paths
+
+    def shifted(self, path: Path, offset: np.ndarray) -> Path:
+        """在修正后的关节曲线上插入中点。保留所有原路径点，复核真实指尖速度。"""
+        q = path.q + offset
+        centres = np.stack([self.arm.forward(row).mean(axis=0) for row in q])
+        if len(q) > 1:
+            peak = np.linalg.norm(np.diff(centres, axis=0), axis=1).max() * FPS
+            if peak > self.arm.speed_mm_s:
+                slower = np.empty((2 * len(q) - 1, 6))
+                slower[::2] = q
+                slower[1::2] = (q[1:] + q[:-1]) / 2
+                q = slower
+        return Path(path.phase, q, path.held)
+
+    def correct_drop(self, paths: list[Path], offset: np.ndarray, scene: Scene, target: Cube) -> list[Path]:
+        """保持框上方对中时的关节补偿至撤离，再重新求回程。"""
+        if [p.phase for p in paths] != ["lower", "R", "E", "home"] or offset[5] != 0:
+            raise ValueError("放置路径或开度修正无效")
+        corrected = [self.shifted(p, offset) for p in paths[:-1]]
+        corrected.append(self.home(corrected[-1].end, target))
+        self.check(corrected, scene, target)
+        return corrected
+
+    def transfer(self, pose: np.ndarray, offset: np.ndarray, scene: Scene, route: Route) -> Transfer:
+        """从实测持物姿态重规划。先试预览位置，补偿后任一段不可用就换同框空位。"""
+        if scene.rim is None or route.slot is None:
+            raise ValueError("缺少已确认的白框或投放点")
+        slots = scene.rim.slots(scene.inside, len(scene.outside) > 1)
+        failures = []
+        for slot in sorted(slots, key=lambda xy: np.linalg.norm(xy - route.slot)):
+            try:
+                reference = self.place(pose, scene, route.target, slot)
+                if not np.any(offset):
+                    return Transfer(slot, reference, reference)
+                carry = self.shifted(reference[0], offset)
+                self.check([carry], scene, route.target)
+                rest = self.correct_drop(reference[1:], offset, scene, route.target)
+                return Transfer(slot, reference, [carry, *rest])
+            except ValueError as exc:
+                failures.append(f"{slot.round(1)} mm {exc}")
+        raise ValueError("实测 H 姿态下没有可行的框内投放路线。" + " / ".join(failures))
+
+    def _route(
+        self,
+        state: np.ndarray,
+        scene: Scene,
+        target: Cube,
+        score: float,
+        until: Until,
+        slots: list[np.ndarray],
+        contact_z: float | None,
+    ) -> Route:
+        approach = self.approach(state, target, contact_z)
+        pick = [] if until == "hover" else self.pick(approach[-1].end, target)
+        self.check(approach + pick, scene, target)
+        if until != "place":
+            return Route(target, score, approach, pick, [], None, self.arm.offset)
+        if len(scene.outside) > 1 or scene.inside:
+            slots = sorted(slots, key=lambda p: np.linalg.norm(p - target.top_mm[:2]))
+        reason = "没有可用投放位置"
+        for slot in slots:
+            try:
+                place = self.place(pick[-1].end, scene, target, slot)
+                return Route(target, score, approach, pick, place, slot, self.arm.offset)
+            except ValueError as exc:
+                reason = str(exc)
+        raise ValueError(f"无法完成放置或撤离。{reason}")
+
+    def choose(
+        self,
+        state: np.ndarray,
+        scene: Scene,
+        until: Until,
+        *,
+        contact_z: float | None = None,
+        locked: Cube | None = None,
+        rejected: dict[int, str] | None = None,
+    ) -> Route:
+        """预览时填充所有候选的拒绝原因。上力后重规划只求优先级最高的可行路线。"""
+        if not scene.outside:
+            raise ValueError("没有确认到框外方块，不能据此判定全部完成")
+        slots = []
+        if until == "place":
+            if scene.rim is None:
+                raise ValueError("未定位到白框，请露出框口四边")
+            slots = scene.rim.slots(scene.inside, len(scene.outside) > 1)
+            if not slots:
+                raise ValueError("白框没有可用投放位置")
+        reasons = []
+        first = None
+        xy = self.arm.forward(state, require_down=False).mean(axis=0)[:2]
+        for target, score, gap in rank(scene, xy):
+            if locked is not None and target is not locked:
+                continue
+            try:
+                if gap < MIN_GAP:
+                    raise ValueError(f"张爪空间不足，距邻块或框边 {gap:.1f} mm，需要 {MIN_GAP:g} mm")
+                route = self._route(state, scene, target, score, until, slots, contact_z)
+                if rejected is None:
+                    return route
+                if first is None:
+                    first = route
+            except ValueError as exc:
+                number = scene.number(target)
+                reasons.append(f"#{number} {target.pixel.round().astype(int).tolist()} {exc}")
+                if rejected is not None:
+                    rejected[number] = str(exc)
+        if first is not None:
+            return first
+        raise ValueError("无可用路线。" + " / ".join(reasons))

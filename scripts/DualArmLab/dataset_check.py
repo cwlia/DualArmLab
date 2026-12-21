@@ -116,11 +116,12 @@ def _check_episode(row: Record, where: str, report: Report) -> None:
     if split in ("train", "val", "pilot"):
         if row.get("status") != "合格":
             report.error("not_approved", where, "示教记录状态须为合格，未通过的原片请留档")
-        stages = [_index(row, event) for event in "SGLBRE"]
+        order = "SGLHBRE" if "H" in row else "SGLBRE"
+        stages = [_index(row, event) for event in order]
         total = _index(row, "total_frames")
         if not all(a < b for a, b in pairwise([*stages, total])):
             report.error(
-                "stage_order", where, f"须满足 0 ≤ S < G < L < B < R < E < 总帧数，收到 {stages} / {total}"
+                "stage_order", where, f"须满足 0 ≤ {' < '.join(order)} < 总帧数，收到 {stages} / {total}"
             )
 
 
@@ -242,10 +243,14 @@ def _window_error(row: Record, expected: list[int], mask: list[bool]) -> str | N
     return None
 
 
-def _check_frames(bounds: Record, episode: Record, frames: list[Record], where: str, report: Report) -> None:
+def _check_frames(
+    bounds: Record, episode: Record, frames: list[Record], where: str, report: Report, clip_end: str
+) -> None:
     start = _index(bounds, "dataset_from_index")
     end = _index(bounds, "dataset_to_index")
-    first, last = episode["S"], episode["E"]
+    if clip_end not in ("H", "E") or clip_end not in episode:
+        raise ValueError("裁剪结束阶段应为已标注的 H 或 E")
+    first, last = episode["S"], episode[clip_end]
     length = last - first + 1
     if len(frames) != length:
         report.error("crop_length", where, f"[{first}, {last}] 应有 {length} 帧，收到 {len(frames)}")
@@ -277,7 +282,7 @@ def _check_frames(bounds: Record, episode: Record, frames: list[Record], where: 
                 fail(
                     line,
                     "crop_mapping",
-                    f"{name} 原帧应为 {first + offset} 且不超过 E={last}，收到 {frame[name]}",
+                    f"{name} 原帧应为 {first + offset} 且不超过 {clip_end}={last}，收到 {frame[name]}",
                 )
 
         # 与 DatasetReader 一样读取元数据边界。ACT 从 t 取到 t+K-1，超出部分只可重复本集末帧。
@@ -372,7 +377,9 @@ def audit(
                     if name in clip and _index(clip, name) != bounds[key][name]:
                         report.error("metadata_mismatch", where, f"清单 {name} 与本地 meta/episodes 不符")
             if episode:
-                _check_frames(bounds.get(key, clip), episode, frames, where, report)
+                _check_frames(
+                    bounds.get(key, clip), episode, frames, where, report, clip.get("clip_end", "E")
+                )
         except ValueError as exc:
             report.error("invalid_clip", where, str(exc))
     for key in groups:

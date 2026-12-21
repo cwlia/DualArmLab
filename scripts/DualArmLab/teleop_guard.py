@@ -40,7 +40,7 @@ GRIP_FEEDBACK_MARGIN = 12
 MAX_FPS = 60
 MAX_SAMPLE_AGE_S = 0.2
 ALIGN_TIMEOUT_S = 45
-# 仅限遥操写入原位目标后出现混合力矩的瞬间。复读期间不重发目标或上力命令。
+# 遥操和单程试停只在首次写入原位目标后复读混合力矩。期间不重发目标或上力命令。
 TORQUE_RECHECKS = 2
 TORQUE_RECHECK_INTERVAL_S = 0.010
 TORQUE_RECHECK_TIMEOUT_S = 0.050
@@ -48,6 +48,14 @@ TORQUE_RECHECK_TIMEOUT_S = 0.050
 
 class _PoseMismatchError(ValueError):
     """Only a start-pose difference may be retried during a read-only alignment check."""
+
+
+class PositionRangeError(ValueError):
+    """保留同一帧的六轴原值，供卸力启动时检查腕部圈数。"""
+
+    def __init__(self, message: str, raw: dict[str, int]) -> None:
+        super().__init__(message)
+        self.raw = raw
 
 
 @contextmanager
@@ -102,7 +110,8 @@ def read_status(bus: SerialMotorsBus, role: str, trace: dict[str, object] | None
         trace["j6_status"] = values["gripper"]
     for name, value in values.items():
         if value != 0:
-            raise ValueError(f"{role} {joint_label(name)} 的 Status 为 {value}，预期 0")
+            detail = "（夹爪负载过载）" if name == "gripper" and value & 32 else ""
+            raise ValueError(f"{role} {joint_label(name)} 的 Status 为 {value}，预期 0{detail}")
     return values
 
 
@@ -135,10 +144,15 @@ def _check_mode(bus: SerialMotorsBus, role: str) -> None:
 def _position_feedback(
     bus: SerialMotorsBus, *, follower: bool, trace: dict[str, object] | None = None
 ) -> dict[str, int]:
-    role = "从臂" if follower else "主臂"
     raw = _read(bus, "Present_Position")
     if trace is not None:
         trace["follower_raw" if follower else "leader_raw"] = raw
+    _check_position_ranges(bus, raw, follower=follower)
+    return raw
+
+
+def _check_position_ranges(bus: SerialMotorsBus, raw: dict[str, int], *, follower: bool) -> None:
+    role = "从臂" if follower else "主臂"
     # 先查原始值。LeRobot 对百分比会截断，先归一化会掩盖夹爪越界。
     for name, pos in raw.items():
         c = bus.calibration[name]
@@ -154,8 +168,7 @@ def _position_feedback(
             message = f"{role} {joint_label(name)} 实际位置 {pos} 超出 {low}–{high}"
             if name == "gripper":
                 message += f"（含反馈容差，校准范围 {c.range_min}–{c.range_max}）"
-            raise ValueError(message)
-    return raw
+            raise PositionRangeError(message, raw)
 
 
 def _positions(
@@ -432,6 +445,7 @@ def _hold_torque(
     *,
     teleop: bool,
     log: MotionLog | None,
+    trial: bool = False,
 ) -> int:
     """只在刚写入保持目标时容许短暂的混合读数。返回经再次核实的全 0 或全 1。"""
     deadline: float | None = None
@@ -447,7 +461,7 @@ def _hold_torque(
             stage = f"复读 {attempt}" if attempt else "写入后"
             log.event("startup_torque", stage=stage, torque=states)
         if torque is None:
-            if not teleop:
+            if not (teleop or trial):
                 raise RuntimeError(f"写入保持目标后从臂仅部分关节上力，{joint_values(states)}")
             # 混合时只放宽本次力矩一致性检查。故障、模式或姿态异常必须立即退出。
             read_status(follower, "从臂")
@@ -463,6 +477,8 @@ def _hold_torque(
         if deadline is not None and time.monotonic() >= deadline:
             break
         if torque is not None:
+            if trial and attempt and torque != 1:
+                raise RuntimeError("试停复读后未全部上力，取消运动")
             return torque
         if attempt >= TORQUE_RECHECKS:
             off = "、".join(joint_label(name) for name, value in states.items() if not value)
@@ -483,6 +499,7 @@ def _holding(
     steps: dict[str, int],
     *,
     teleop: bool = False,
+    trial: bool = False,
     log: MotionLog | None = None,
 ) -> Iterator[dict[str, int]]:
     # 写入目标本身就可能使舵机上力。首次写入、回读和跟随都必须在清理范围内。
@@ -497,7 +514,7 @@ def _holding(
             cleanup.callback(signal.signal, sig, signal.signal(sig, _interrupt))
         try:
             _write_goals(follower, hold)
-            torque = _hold_torque(follower, hold, steps, teleop=teleop, log=log)
+            torque = _hold_torque(follower, hold, steps, teleop=teleop, log=log, trial=trial)
             if torque == 0:
                 follower.enable_torque()
             final = torque_state(follower)
