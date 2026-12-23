@@ -208,6 +208,7 @@ class Planner:
 
     def place(self, start: np.ndarray, scene: Scene, target: Cube, slot: np.ndarray) -> list[Path]:
         """从 H 交接点出发。下降至框沿上方再张爪，避免未知框底高度的碰撞。"""
+        scene.require_resolved()
         if not scene.rim or scene.rim.clearance(slot) < 20:
             raise ValueError("框口内无有效释放点")
         if any(np.linalg.norm(c.top_mm[:2] - slot) < 31 for c in scene.inside):
@@ -309,6 +310,7 @@ class Planner:
             raise ValueError("没有确认到框外方块，不能据此判定全部完成")
         slots = []
         if until == "place":
+            scene.require_resolved()
             if scene.rim is None:
                 raise ValueError("未定位到白框，请露出框口四边")
             slots = scene.rim.slots(scene.inside, len(scene.outside) > 1)
