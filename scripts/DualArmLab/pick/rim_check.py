@@ -20,6 +20,28 @@ IDS = (21, 22)
 RIM_PRIOR_MM = (82.0, 104.0)
 
 
+def current_result(top: tuple) -> Path:
+    """核实本轮联合标定的板位、两台相机和文件摘要，仅供只读复核。"""
+    root, setup, _, sha = top
+    pointer = root / "joint_capture.yaml"
+    visual.need(pointer.is_file(), "本轮没有联合采集记录")
+    data = core.read_yaml(pointer)
+    visual.need(
+        data["status"] == "ready" and data["batch"] == setup["setup_id"] and data["top_sha256"] == sha,
+        "本轮联合采集未完成或主摄参数已变",
+    )
+    wrist = visual.calibration("wrist", data["wrist_round"])
+    visual.need(wrist[3] == data["wrist_sha256"], "腕摄内参已变")
+    parent = wrist[0] / "手眼标定"
+    folder = (parent / data["session"] / data["result"]).resolve()
+    visual.need(
+        folder.parent.parent == parent.resolve()
+        and core.digest(folder / "top_to_base.candidate.yaml") == data["sha256"],
+        "联合结果路径或摘要已改变",
+    )
+    return folder
+
+
 def board_camera(number: int | None, result: Path | None = None) -> tuple[TopCalibration, dict, dict]:
     """仅在板坐标系比较同一帧的算法。不得传给执行器。"""
     root, setup, intr, sha = visual.calibration("top", number)
@@ -391,8 +413,6 @@ def main() -> None:
         label_sheet(args.sheet)
         return
     if args.joint:
-        from ..calibration.dual import current_result
-
         args.result = current_result(visual.calibration("top", args.top))
     camera, setup, intr = board_camera(args.top, args.result)
     size = tuple(args.size or RIM_PRIOR_MM)

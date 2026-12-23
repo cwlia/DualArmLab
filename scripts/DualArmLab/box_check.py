@@ -14,7 +14,7 @@ from PIL import Image, ImageDraw, ImageFont
 from .calibration import capture, core, visual
 from .calibration.preview_text import _cjk_font, _lines
 from .hover_vision import FRAMES, SIDE_MM
-from .pick import box_review, rim_check
+from .pick import box_review, rim_check, scene
 from .vision_calibration import Intrinsics, TopCalibration
 
 TITLE = "C01 | Top camera only | S save  B board  Q exit"
@@ -22,24 +22,9 @@ TITLE = "C01 | Top camera only | S save  B board  Q exit"
 
 def profile(number, thickness):
     """优先沿用该轮已核对的联合板位，普通主摄轮次使用 top_to_board。"""
-    root, setup, _, sha = visual.calibration("top", number)
-    pointer = root / "joint_capture.yaml"
-    folder = None
-    if pointer.exists():
-        data = core.read_yaml(pointer)
-        visual.need(
-            data["status"] == "ready" and data["batch"] == setup["setup_id"] and data["top_sha256"] == sha,
-            "本轮联合采集未完成或主摄参数已变",
-        )
-        wrist = visual.calibration("wrist", data["wrist_round"])
-        visual.need(wrist[3] == data["wrist_sha256"], "腕摄内参已变")
-        parent = wrist[0] / "手眼标定"
-        folder = (parent / data["session"] / data["result"]).resolve()
-        visual.need(
-            folder.parent.parent == parent.resolve()
-            and core.digest(folder / "top_to_base.candidate.yaml") == data["sha256"],
-            "联合结果路径或摘要已改变",
-        )
+    top = visual.calibration("top", number)
+    root, setup, _, _ = top
+    folder = rim_check.current_result(top) if (root / "joint_capture.yaml").exists() else None
     cam, setup, intr = rim_check.board_camera(setup["round_number"], folder)
     visual.need(setup["image_size"] == [640, 480], "需要 640×480 主摄标定轮次")
     return root, replace(cam, table_d_m=-thickness / 1000), setup, intr
@@ -73,7 +58,7 @@ def marker_label(evidence: box_review.MarkerEvidence, modes: tuple[str, ...]) ->
     return "无双码  ·  使用白框边缘"
 
 
-def review(cam, frames, height, tracker=None, *, use_aruco=False):
+def review(cam, frames, height, tracker=None, *, use_aruco=False, coordinate_frame="board", locked=None):
     if tracker is not None:
         use_aruco = tracker.use_aruco
     raw = frames[-1]
@@ -81,16 +66,18 @@ def review(cam, frames, height, tracker=None, *, use_aruco=False):
         "allowed_for_motion": False,
         "aruco_enabled": use_aruco,
         "frames": len(frames),
-        "frame": "board",
+        "frame": coordinate_frame,
         "camera_matrix": cam.intrinsics.matrix.tolist(),
         "distortion_coefficients": cam.intrinsics.distortion.tolist(),
         "box_rim_height_mm": height,
         "table_z_mm": cam.table_d_m * 1000,
-        "T_board_camera_m": cam.t_base_camera.tolist(),
+        f"T_{coordinate_frame}_camera_m": cam.t_base_camera.tolist(),
     }
     try:
         if tracker is not None:
             row, valid = tracker.update(cam, raw, height)
+            info["lock_active"] = tracker.lock is not None
+            info["shift_mm"] = tracker.shift_mm
             if not valid:
                 info["error"] = "变化待复核，虚线为上次位置。" if row else "正在寻找稳定的白框和方块…"
                 if tracker.moving:
@@ -101,19 +88,33 @@ def review(cam, frames, height, tracker=None, *, use_aruco=False):
                         info["error"] = markers.warning + "，等待完整框沿。"
                 return box_review.overlay(raw, row, False), info
         else:
-            row, spread = box_review.burst(cam, frames, height, use_aruco=use_aruco)
+            if locked is not None:
+                info["lock_active"] = True
+                info["rim_lock"] = {
+                    "threshold_mm": box_review.LOCK_MM,
+                    "reused": locked.reused,
+                    "shifts_mm": locked.shifts,
+                    "reference_px": locked.lock.rim.pixels.tolist(),
+                }
+            row, spread = box_review.burst(cam, frames, height, use_aruco=use_aruco, locked=locked)
+            if locked is not None:
+                corners = np.array([r.pixels for r in locked.samples])
+                spread = float(np.linalg.norm(corners[:, None] - corners, axis=-1).max())
             info["max_corner_shift_px"] = spread
         count = len(row.inside)
         label = f"框内估计 {count} 块" if count or not row.unknown else "框内数量待复核"
         if row.unknown and count:
-            label += "，另有遮挡"
+            label += "，另有待核区域"
         if row.partial_count:
             label = (f"框内 {count} 块，另有" if count else "框内") + f"疑似 {row.partial_count} 块被遮挡"
         tags = row.markers
         modes = row.frame_modes or (tags.mode,)
         if "aruco_estimate" in modes and not count:
             label = "框内数量待复核"
+        if not row.inside_stable:
+            label = "框内变化待复核"
         info.update(
+            inside_stable=row.inside_stable,
             marker_ids=[key for key, _ in tags.quads],
             marker_status=marker_label(tags, modes)
             if use_aruco
@@ -124,10 +125,13 @@ def review(cam, frames, height, tracker=None, *, use_aruco=False):
             predicted_rim_px=None if tags.predicted is None else tags.predicted.pixels.tolist(),
             outside=len(row.outside) if row.outside_stable else None,
             outside_pairs=row.outside_pairs if row.outside_stable else None,
+            packed_sizes=list(row.packed_sizes) if row.outside_stable else [],
             near_rim_px=[point.tolist() for point in row.near_rim] if row.outside_stable else [],
             inside_label=label,
             partial_inside=row.partial_count,
-            estimated_inside=count if not row.unknown and (count or "aruco_estimate" not in modes) else None,
+            estimated_inside=count
+            if row.inside_stable and not row.unknown and (count or "aruco_estimate" not in modes)
+            else None,
             estimated_px=row.inside.tolist(),
             confirmed_inside=0,
             inside_px=[],
@@ -142,7 +146,16 @@ def review(cam, frames, height, tracker=None, *, use_aruco=False):
         return raw.copy(), info
 
 
-def replay(source, number=None, *, use_aruco=False, output=None):
+def replay(
+    source,
+    number=None,
+    *,
+    use_aruco=False,
+    output=None,
+    strict=False,
+    suggest_separation=False,
+    enable_lock=True,
+):
     """只读历史原图，复算结果写到单独目录。"""
     groups = sorted(p for p in source.glob("P[0-9]*") if p.is_dir())
     if not groups:
@@ -150,7 +163,10 @@ def replay(source, number=None, *, use_aruco=False, output=None):
     target = (output or source) / ("稳定性复算-" + core.stamp())
     target.mkdir(parents=True)
     legacy = None
-    processed = 0
+    previous_lock = None
+    last_setup = None
+    tracker = box_review.Tracker(use_aruco=use_aruco, enable_lock=enable_lock)
+    processed = passed = rim_ok = grasp_ok = place_ok = 0
     print("复算目录", target)
     for group in groups:
         paths = sorted(group.glob("top_*.png"))
@@ -188,12 +204,43 @@ def replay(source, number=None, *, use_aruco=False, output=None):
         frames = [cv2.imread(str(path)) for path in paths]
         if any(im is None or im.shape != (480, 640, 3) for im in frames):
             raise ValueError(f"{group.name} 主摄原图不可读或尺寸异常。")
-        view, info = review(cam, frames, height, use_aruco=use_aruco)
-        tracker = box_review.Tracker(use_aruco=use_aruco)
+        # 不跨相机、内参、板位或高度沿用模板。即便标定相同，也逐帧核对实拍框沿。
+        setup_key = (
+            optical.matrix.tobytes(),
+            optical.distortion.tobytes(),
+            cam.t_base_camera.tobytes(),
+            cam.table_d_m,
+            height,
+        )
+        if setup_key != last_setup:
+            previous_lock = None
+            tracker.reset()
+            last_setup = setup_key
+        elif previous_lock is not None:
+            cam = previous_lock.camera
+        locked = None
+        if tracker.enable_lock:
+            locked = box_review.confirm_lock(cam, frames, height, previous_lock)
+            if locked is None and previous_lock is not None:
+                locked = box_review.confirm_lock(cam, frames, height)
+            previous_lock = locked.lock if locked else None
+        view, info = review(cam, frames, height, use_aruco=use_aruco, locked=locked)
+        fits_before = tracker.fit_calls
         preview = [review(cam, [f], height, tracker)[1] for f in frames]
+        info["preview_rim_fits"] = tracker.fit_calls - fits_before
+        info["preview_locked"] = [p.get("lock_active", False) for p in preview]
         info["preview_counts"] = [p.get("estimated_inside") for p in preview]
         info["preview_outside"] = [p.get("outside") for p in preview]
         msg = info.get("error") or f"{group.name}  角点最大变化 {info['max_corner_shift_px']:.2f} px"
+        if strict:
+            view = checked_view(view, info, cam, frames, height, locked=locked)
+            passed += int(info["selection"]["passed"])
+            rim_ok += int(info["selection"]["rim_stable"])
+            grasp_ok += int(info["selection"]["grasp"]["passed"])
+            place_ok += int(info["selection"]["place"]["passed"])
+            msg = f"{group.name} · " + info["selection"]["message"]
+            if suggest_separation:
+                msg = f"{group.name} · " + separation_advice(info) + " · " + info["selection"]["message"]
         print(
             msg,
             info.get("inside_label", ""),
@@ -207,6 +254,11 @@ def replay(source, number=None, *, use_aruco=False, output=None):
         (target / (group.name + ".json")).write_text(json.dumps(info, ensure_ascii=False, indent=2) + "\n")
 
     visual.need(processed > 0, "没有完整的六帧记录")
+    if strict:
+        print(
+            f"稳定白框 {rim_ok}/{processed}，抓取单块候选 {grasp_ok}/{processed}，投放区可选位 {place_ok}/{processed}。"
+        )
+        print(f"只读全场复核通过 {passed}/{processed} 组，未连接设备。")
     return target
 
 
@@ -216,7 +268,12 @@ def panel(view, info, message, *, mode="live"):
     draw = ImageDraw.Draw(canvas)
 
     if _cjk_font(16, False) is None:
-        heading = {"live": "Live camera", "demo": "Synthetic demo", "replay": "Offline replay"}[mode]
+        heading = {
+            "live": "Live camera",
+            "demo": "Synthetic demo",
+            "replay": "Offline replay",
+            "diagnostic": "Review only - STOP",
+        }[mode]
 
         def count(key):
             return info[key] if info.get(key) is not None else "unconfirmed"
@@ -229,8 +286,16 @@ def panel(view, info, message, *, mode="live"):
             f"Near rim  {len(info.get('near_rim_px', []))}  (count only)",
             "Check visibility and stability" if "error" in info else "Yellow: estimate   Green: outside",
             "S  Save six frames    B  Board pose" if mode == "live" else "",
-            "Q  Exit" if mode != "replay" else "",
+            "Q  Exit" if mode in ("live", "demo") else "",
         ]
+        if "selection" in info:
+            check = info["selection"]
+            lines[2:6] = [
+                f"Rim   {check['rim_hits']}/{FRAMES}   stable: {check['rim_stable']}",
+                f"Single grasp target   {check['grasp']['passed']}",
+                f"Drop zone   {check['place']['passed']}",
+                f"Full scene   {check['passed']}",
+            ]
         for i, text in enumerate(lines):
             draw.text((660, 20 + 54 * i), text, font=ImageFont.load_default(size=17), fill="white")
         return cv2.cvtColor(np.asarray(canvas), cv2.COLOR_RGB2BGR)
@@ -244,11 +309,39 @@ def panel(view, info, message, *, mode="live"):
     line(59, "仅视觉检测   ·   不控制机械臂")
     line(
         96,
-        "六帧复核" if info["frames"] == FRAMES else "连续跟踪  ·  双帧确认",
+        (
+            f"已锁框 · 最大位移 {max(info['rim_lock']['shifts_mm']):.2f} mm"
+            if "rim_lock" in info
+            else f"已锁框 · 位移 {info['shift_mm']:.2f} / {box_review.LOCK_MM:g} mm"
+            if info.get("lock_active")
+            else "六帧复核"
+            if info["frames"] == FRAMES
+            else "实时估计  ·  框内外分别确认"
+        ),
         16,
         "#7bc5ff",
     )
-    if "error" in info:
+    check = info.get("selection")
+    if check:
+        line(
+            127,
+            f"白框 {check['rim_hits']}/{FRAMES} 帧 · " + ("稳定" if check["rim_stable"] else "待复核"),
+            18,
+            "#7bc5ff",
+        )
+        for y, label, key in [(169, "抓取候选", "grasp"), (209, "投放区", "place")]:
+            stage = check[key]
+            line(
+                y,
+                label + "  " + stage.get("message", "待复核").split("，")[0][:14],
+                15,
+                "#67edb5" if stage["passed"] else "#ffba65",
+            )
+        if check["passed"]:
+            message = f"计数复核通过 · 框外 {check['outside']} 块，框内 {check['inside']} 块。仍需检查张爪间距和路径。"
+        else:
+            message = "全场待复核 · " + check["message"].split(" · ")[-1]
+    elif "error" in info:
         line(131, info["error"], 17, "#ffba65")
     else:
         line(
@@ -256,6 +349,7 @@ def panel(view, info, message, *, mode="live"):
             (
                 f"框外估计 {info['outside']} 块"
                 + (f"  ·  贴靠 {info['outside_pairs']} 对" if info.get("outside_pairs") else "")
+                + ("  ·  成团仅计数" if info.get("packed_sizes") else "")
             )
             if info["outside"] is not None
             else "框外待复核",
@@ -266,7 +360,7 @@ def panel(view, info, message, *, mode="live"):
             168,
             info["inside_label"],
             18,
-            "#ffba65" if info["unresolved"] else "#67edb5",
+            "#ffba65" if info["unresolved"] or not info.get("inside_stable", True) else "#67edb5",
         )
         line(
             202,
@@ -274,19 +368,24 @@ def panel(view, info, message, *, mode="live"):
             15,
             "#ffba65" if "aruco_estimate" in info["frame_modes"] else "#8fcaee",
         )
-    if info.get("near_rim_px"):
+    if not check and info.get("near_rim_px"):
         line(227, f"紫圈 · {len(info['near_rim_px'])} 块贴近盒沿，仅计数", 15, "#f499eb")
     line(254, message, 16, "#ffcf87")
     if mode == "live":
         line(326, "S   读取并保存新一组六帧")
         line(362, "B   用五圆板临时更新板位")
-        line(398, "Q   退出并释放主摄")
+        line(398, "R   重新找框       Q   退出")
     elif mode == "demo":
         line(326, "示例包含两个相贴的框内方块")
         line(362, "运行时加 --live 打开已标定主摄")
         line(398, "Q   退出演示")
+    elif mode == "diagnostic":
+        line(346, "未生成可执行路线", 18, "#ffba65")
+        line(387, "图中数量和标记仅供人工复核")
     else:
         line(326, "历史画面复算  ·  未连接设备")
+        if "separation" in info:
+            line(364, info["separation"]["message"], 16, "#7bc5ff")
     line(444, "黄圈为估计，绿圈为框外，橙框待核对", 15, "#ffba65")
     return cv2.cvtColor(np.asarray(canvas), cv2.COLOR_RGB2BGR)
 
@@ -336,12 +435,156 @@ def demo(check, snapshot):
         cv2.destroyAllWindows()
 
 
-def live(cam, setup, intr, height, base, *, use_aruco=False):
+def check_selection(cam, frames, height, *, locked=None):
+    """同一组六帧分别评估单块、投放区与原有全场检查。三项都不授权运动。"""
+    grasp = {"passed": False}
+    place = {"passed": False}
+    result = {
+        "passed": False,
+        "allowed_for_motion": False,
+        "grasp": grasp,
+        "place": place,
+        "rim_hits": 0,
+        "rim_stable": False,
+    }
+    try:
+        visual.need(len(frames) == FRAMES, f"选块需要 {FRAMES} 帧主摄原图")
+        if locked is None:
+            groups, samples = scene.scan_frames(cam, frames, height, "place")
+            result["rim_method"] = "independent"
+        else:
+            # 只读诊断用每帧实测的边缘位移评估占用，不将锁定模板写入运动链。
+            groups = [scene.candidates(cam, frame) for frame in frames]
+            samples = locked.samples
+            result["rim_method"] = "edge_tracking"
+        rims = [r for r in samples if r is not None]
+        result["rim_hits"] = len(rims)
+        result["rim_by_frame"] = [r is not None for r in samples]
+        try:
+            pts = scene.grasp_candidates(cam, frames, groups, rims)
+            grasp.update(
+                passed=bool(pts),
+                pixels=pts,
+                message=f"独立单块 {len(pts)} 个" if pts else "无连续六帧的独立框外单块",
+            )
+        except (ValueError, cv2.error) as exc:
+            grasp["message"] = str(exc)
+        try:
+            visual.need(len(rims) == FRAMES, f"白框仅 {len(rims)}/{FRAMES} 帧")
+            for rim in rims[1:]:
+                rims[0].check(rim)
+            result["rim_stable"] = True
+            result["rim_px"] = rims[-1].pixels.tolist()
+            tray = scene.placement_scene(cam, frames, groups, rims)
+            slots = tray.rim.slots(tray.inside, multiple=True)
+            place.update(
+                passed=bool(slots),
+                inside=len(tray.inside),
+                slots=len(slots),
+                message=f"可选落点 {len(slots)} 个" if slots else "没有可用投放位置",
+            )
+        except (ValueError, cv2.error) as exc:
+            place["message"] = str(exc)
+        # 兼容原六帧全场检查。不能以任一单项代替全场检查、张爪间距或运动规划。
+        observed = scene.assemble(camera=cam, frames=frames, groups=groups, rims=rims, until="place")
+        visual.need(observed.rim is not None, "未定位到完整白框")
+        observed.require_resolved()
+        visual.need(bool(observed.outside), "没有可确认的框外方块")
+        result.update(
+            passed=True,
+            outside=len(observed.outside),
+            inside=len(observed.inside),
+            inside_px=[c.pixel.tolist() for c in observed.inside],
+            outside_px=[c.pixel.tolist() for c in observed.outside],
+        )
+        result["message"] = f"框外 {len(observed.outside)} 块，框内 {len(observed.inside)} 块"
+    except (ValueError, cv2.error) as exc:
+        result["message"] = str(exc)
+    result["message"] = (
+        ("锁框复核 · " if locked else "")
+        + f"白框 {result['rim_hits']}/{FRAMES} · 抓取单块{'有' if grasp['passed'] else '待核'} · 投放区{'有位' if place['passed'] else '待核'}"
+        + (" · 全场通过" if result["passed"] else " · 全场未过")
+        + " · "
+        + result["message"]
+    )
+    return result
+
+
+def checked_view(view, info, cam, frames, height, *, locked=None):
+    """保留预览记录。预览丢失时，六帧复核的当帧框沿及目标仍可独立显示。"""
+    check = check_selection(cam, frames, height, locked=locked)
+    info["selection"] = check
+    mismatch = check["passed"] and (
+        check["outside"] != info.get("outside") or check["inside"] != info.get("estimated_inside")
+    )
+    if ("error" not in info and not mismatch) or not check["rim_stable"]:
+        return view
+    info["overlay_source"] = "six_frame_review"
+    view = frames[-1].copy()
+    cv2.polylines(view, [np.rint(check["rim_px"]).astype(np.int32)], True, (245, 195, 20), 2, cv2.LINE_AA)
+    for points, color in [
+        (check.get("inside_px", []), (0, 210, 255)),
+        (check.get("outside_px", check["grasp"].get("pixels", [])), (105, 240, 85)),
+    ]:
+        for point in points:
+            cv2.circle(view, tuple(np.rint(point).astype(int)), 12, color, 2, cv2.LINE_AA)
+    return view
+
+
+def separation_advice(info):
+    """只给复核建议。估计数量不替代六帧检查或机械臂路径验证。"""
+    check = info["selection"]
+    count = info.get("outside")
+    grouped = sum(info.get("packed_sizes", [])) + 2 * (info.get("outside_pairs") or 0)
+    if check["passed"] and not check.get("grasp", {}).get("passed", True):
+        msg = "计数已确认，未见独立单块，不拨动"
+    elif info.get("error") or count is None:
+        msg = "画面不稳，先重拍"
+    elif info.get("near_rim_px") or any(info.get("cutoff_edges", ())):
+        msg = "贴框或遮挡，不拨动"
+    elif grouped and not check["passed"]:
+        msg = "疑似贴靠，先复核，不拨动"
+    elif (
+        not check["passed"]
+        or count != check.get("outside")
+        or info.get("estimated_inside") != check.get("inside")
+    ):
+        msg = "先复核场景，不拨动"
+    elif not grouped:
+        msg = "未见稳定贴靠"
+    elif count > grouped:
+        msg = "优先评估独立方块"
+    else:
+        msg = "建议评估分离，再拍六帧"
+    info["separation"] = {
+        "message": msg,
+        "estimated_grouped": grouped,
+        "allowed_for_motion": False,
+    }
+    return msg
+
+
+def live(
+    cam,
+    setup,
+    intr,
+    height,
+    base,
+    *,
+    use_aruco=False,
+    strict=False,
+    suggest_separation=False,
+    enable_lock=True,
+):
     print("已启用白框双码对照。" if use_aruco else "仅按框沿定位，未启用 ArUco。黄边表示疑似遮挡。")
+    if enable_lock and not use_aruco:
+        print(
+            f"两帧确认后锁框，角点相对初始位置偏移超过 {box_review.LOCK_MM:g} mm 或边缘失效时重找。R 手动重找。"
+        )
     print("S 保存，B 临时重读板位，Q 退出。保存目录", base, flush=True)
-    msg = "主摄支架若动过，先按 B 重读板位。"
+    msg = "按 S 保存并检查六帧。支架动过先按 B 重读板位。" if strict else "主摄支架若动过，先按 B 重读板位。"
     index = 0
-    tracker = box_review.Tracker(use_aruco=use_aruco)
+    tracker = box_review.Tracker(use_aruco=use_aruco, enable_lock=enable_lock)
     with visual.stream(setup, intr) as (read, _):
         cv2.namedWindow(TITLE, cv2.WINDOW_NORMAL)
         try:
@@ -352,10 +595,14 @@ def live(cam, setup, intr, height, base, *, use_aruco=False):
                 key = cv2.waitKey(10) & 255
                 if key in (27, 81, 113) or cv2.getWindowProperty(TITLE, cv2.WND_PROP_VISIBLE) < 1:
                     break
+                if key in (82, 114):
+                    tracker.reset()
+                    msg = "已解除锁框，正在重新确认框沿。"
+                    continue
                 if key in (66, 98):
                     try:
                         cam = board_pose(read, intr, cam)
-                        tracker = box_review.Tracker(use_aruco=use_aruco)
+                        tracker = box_review.Tracker(use_aruco=use_aruco, enable_lock=enable_lock)
                         msg = "板位更新成功，仅本次有效。移走板再摆白框。"
                     except (ValueError, cv2.error) as exc:
                         msg = "未更新，请重试。" + str(exc)
@@ -368,9 +615,26 @@ def live(cam, setup, intr, height, base, *, use_aruco=False):
                     for i, frame in enumerate(frames, 1):
                         capture.save_png(dest / f"top_{i:02d}.png", frame)
                     print(f"{dest.name} 六张原图已保存", dest, flush=True)
-                    view, info = review(cam, frames, height, use_aruco=use_aruco)
-                    tracker = box_review.Tracker(use_aruco=use_aruco)
+                    locked = None
+                    if tracker.enable_lock:
+                        locked = box_review.confirm_lock(cam, frames, height, tracker.lock)
+                        if locked is None and tracker.lock is not None:
+                            locked = box_review.confirm_lock(cam, frames, height)
+                    view, info = review(cam, frames, height, use_aruco=use_aruco, locked=locked)
+                    tracker.reset()
+                    if locked is not None:
+                        tracker.lock = locked.lock
                     msg = f"{dest.name} 已存。" + info.get("error", info.get("marker_status", ""))
+                    if strict:
+                        view = checked_view(view, info, cam, frames, height, locked=locked)
+                        msg = f"上次保存 {dest.name} · " + info["selection"]["message"]
+                        if suggest_separation:
+                            msg = (
+                                f"上次 {dest.name} · "
+                                + info["selection"]["message"]
+                                + " · "
+                                + separation_advice(info)
+                            )
                     capture.save_png(dest / "review.png", panel(view, info, msg))
                     (dest / "result.json").write_text(json.dumps(info, ensure_ascii=False, indent=2) + "\n")
                     print(msg, dest, flush=True)
@@ -388,8 +652,22 @@ def main(argv=None):
     parser.add_argument("--snapshot", type=Path, help="保存合成演示截图 PNG")
     parser.add_argument("--output", type=Path, help="采集或复算的输出父目录")
     parser.add_argument("--board-mm", type=float, default=4.0, help="标定板厚度，默认 4 mm")
+    parser.add_argument("--no-rim-lock", action="store_true", help="关闭只读锁框，按原逐帧流程作对照")
     parser.add_argument("--aruco", action="store_true", help="实时或回放时启用可选白框双码 21、22")
+    parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="实时保存或回放时做六帧只读复核，配合 --no-rim-lock 使用原正式检查",
+    )
+    parser.add_argument(
+        "--suggest-separation",
+        action="store_true",
+        help="保存或回放六帧时提示框外贴靠及分离建议，自动启用 --strict，不控制机械臂",
+    )
     args = parser.parse_args(argv)
+    args.strict = args.strict or args.suggest_separation
+    if args.strict and not (args.live or args.replay):
+        parser.error("--strict 需搭配 --live 或 --replay")
     if args.check and args.replay:
         parser.error("--replay 已是离线模式，请去掉 --check")
     if args.snapshot and (args.live or args.replay):
@@ -405,7 +683,15 @@ def main(argv=None):
             print("标定文件检查通过，未打开设备。")
             return
     if args.replay:
-        replay(args.replay, args.round, use_aruco=args.aruco, output=args.output)
+        replay(
+            args.replay,
+            args.round,
+            use_aruco=args.aruco,
+            output=args.output,
+            strict=args.strict,
+            suggest_separation=args.suggest_separation,
+            enable_lock=not args.no_rim_lock,
+        )
         return
     if not args.check:
         if sys.platform.startswith("linux"):
@@ -422,7 +708,17 @@ def main(argv=None):
         )
     if args.live:
         base = (args.output or root / "reports") / ("框内复核-" + core.stamp())
-        live(cam, setup, intr, height, base, use_aruco=args.aruco)
+        live(
+            cam,
+            setup,
+            intr,
+            height,
+            base,
+            use_aruco=args.aruco,
+            strict=args.strict,
+            suggest_separation=args.suggest_separation,
+            enable_lock=not args.no_rim_lock,
+        )
     else:
         demo(args.check, args.snapshot)
 

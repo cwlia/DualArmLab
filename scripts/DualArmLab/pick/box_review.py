@@ -3,19 +3,20 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from itertools import product
 from time import monotonic
 
 import cv2
 import numpy as np
 
 from ..hover_vision import Cube, candidates, fit_contour
-from . import rim_check as rc
+from . import interior, rim_check as rc
 from .scene import Rim, _align
 
 GRID = np.indices((161, 161))[::-1].transpose(1, 2, 0) - 80
 
 
-def _edges(strip, span, extent, chroma=None):
+def _edges(strip, span, extent, chroma=None, *, max_gap=7, center_weight=0.11):
     """先用亮色像素拟合框沿。深色区域只能复核遮挡，不参与框位打分。"""
     r = round(extent * 0.36)
     gray = strip[:, 80 - r : 81 + r].astype(np.float32)
@@ -36,9 +37,9 @@ def _edges(strip, span, extent, chroma=None):
         responses.append((idx - 80, np.minimum(white, 23)))
     (left, a), (right, b) = responses
     gap = np.abs(right - left[:, None] - span)
-    penalty = 0.95 * gap + 0.11 * abs(left[:, None] + right)
+    penalty = 0.95 * gap + center_weight * abs(left[:, None] + right)
     scores = a[:, None] + b - penalty
-    scores[(gap > 7) | (a[:, None] < 2.0) | (b < 2.0)] = -np.inf
+    scores[(gap > max_gap) | (a[:, None] < 2.0) | (b < 2.0)] = -np.inf
     i, j = np.unravel_index(scores.argmax(), scores.shape)
 
     def interrupted(pos: int, sign: int) -> bool:
@@ -185,7 +186,7 @@ def _wall_score(camera: rc.TopCalibration, image: np.ndarray, rim: Rim) -> float
     return float(np.clip(np.median(change, axis=1), -10, 10).sum())
 
 
-def refine(camera, image, height, guide=None):
+def refine(camera, image, height, guide=None, *, strict=False, centered=False):
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
     # 欠曝时先提亮供直线搜索和截断判断，不更改原图。
     brightness = float(np.median(gray[::5, ::5]))
@@ -204,7 +205,9 @@ def refine(camera, image, height, guide=None):
         best = None
         score = -np.inf
         for index, (centre, axis) in enumerate(seeds()):
-            result = _search(camera, gray, height, centre, axis, tracking=False, tint=tint, image=image)
+            result = _search(
+                camera, gray, height, centre, axis, tracking=False, tint=tint, image=image, strict=strict
+            )
             if result is None:
                 continue
             value = result[2] + 1.25 * _wall_score(camera, image, result[0])
@@ -217,10 +220,23 @@ def refine(camera, image, height, guide=None):
     diffs = np.roll(guide.xy, -1, axis=0) - guide.xy
     edge = diffs[np.argmax(np.linalg.norm(diffs, axis=1))]
     axis = edge / np.linalg.norm(edge)
-    return _search(camera, gray, height, centre, axis, tracking=True, tint=tint)
+    return _search(
+        camera,
+        gray,
+        height,
+        centre,
+        axis,
+        tracking=True,
+        tint=tint,
+        image=image if strict else None,
+        strict=strict,
+        centered=centered,
+    )
 
 
-def _search(camera, gray, height, centre, axis, tracking, tint=None, image=None):
+def _search(
+    camera, gray, height, centre, axis, tracking, tint=None, image=None, strict=False, centered=False
+):
     basis = np.array([[axis[1], -axis[0]], axis])
     uv = rc.project(camera, GRID @ basis + centre, height + camera.table_d_m * 1000).astype(np.float32)
     patch = cv2.remap(gray, uv, None, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
@@ -231,6 +247,8 @@ def _search(camera, gray, height, centre, axis, tracking, tint=None, image=None)
     )
     winners = {}
     angles = range(-3, 4) if tracking else range(-8, 9)
+    if tracking and strict:
+        angles = np.arange(-4, 4.1, 0.25 if centered else 0.5)
     short, long = rc.RIM_PRIOR_MM
     for angle in angles:
         m = cv2.getRotationMatrix2D((80, 80), angle, 1)
@@ -239,9 +257,15 @@ def _search(camera, gray, height, centre, axis, tracking, tint=None, image=None)
         for swap in [False] if tracking else [False, True]:
             v = rotated.T if swap else rotated
             t = rotated_tint.T if swap else rotated_tint
-            a, b = _edges(v.T, short, long, t.T), _edges(v, long, short, t)
+            limit = 5 if strict or tracking else 7
+            penalty = 0.85 if centered else 0.11
+            a, b = (
+                _edges(v.T, short, long, t.T, max_gap=limit, center_weight=penalty),
+                _edges(v, long, short, t, max_gap=limit, center_weight=penalty),
+            )
             score = a[0] + b[0] - abs(angle) * 0.12
-            if score <= (winners[swap][2] if swap in winners else 30) or min(a[0], b[0]) < 11:
+            key = (swap, angle) if strict else swap
+            if score <= (winners[key][2] if key in winners else 30) or min(a[0], b[0]) < 11:
                 continue
             rect = np.array([[a[1], b[1]], [a[2], b[1]], [a[2], b[2]], [a[1], b[2]]])
             if swap:
@@ -250,7 +274,27 @@ def _search(camera, gray, height, centre, axis, tracking, tint=None, image=None)
             px = rc.project(camera, xy, height + camera.table_d_m * 1000)
             if (px < 2).any() or (px >= [638, 478]).any():
                 continue
-            winners[swap] = Rim(px, xy, height), (b[3][0], a[3][1], b[3][1], a[3][0]), score
+            winners[key] = Rim(px, xy, height), (b[3][0], a[3][1], b[3][1], a[3][0]), score
+    if strict:
+        # 多个角度有强边时，排除不满足上沿尺寸与侧壁方向的候选，再选得分最高者。
+        best, value = None, -np.inf
+        for hit in sorted(winners.values(), key=lambda h: -h[2]):
+            r, _, score = hit
+            if score < 40:
+                break
+            sides = sorted(np.linalg.norm(np.roll(r.xy, 1, axis=0) - r.xy, axis=1)[:2])
+            if np.max(abs(np.array(sides) - rc.RIM_PRIOR_MM)) > 5:
+                continue
+            drift = np.linalg.norm(r.xy.mean(0) - centre) if tracking else 0
+            if drift > 3:
+                continue
+            wall = _wall_score(camera, image, r)
+            merit = score + 1.25 * wall - 2 * drift
+            if wall < 8 or merit <= value:
+                continue
+            if _support(gray, r.pixels) and not _gripper_plate(gray, r.pixels):
+                best, value = hit, merit
+        return best
     # 盒子旋转后两组长短边都可能成立，比较上沿证据后再选方向。
     valid = [
         hit
@@ -262,6 +306,38 @@ def _search(camera, gray, height, centre, axis, tracking, tint=None, image=None)
     if image is None or len(valid) == 1:
         return valid[0]
     return max(valid, key=lambda hit: hit[2] + 1.25 * _wall_score(camera, image, hit[0]))
+
+
+def refit_series(camera, frames, height):
+    """中值图只确定搜索范围。每帧须独立通过四边、尺寸、色差和安装板排除检查。"""
+    if len(frames) < 2 or all(np.array_equal(frames[0], f) for f in frames[1:]):
+        return []
+    thumbs = [_thumbnail(f) for f in frames]
+    if any(_moving(a, b) for a, b in zip(thumbs, thumbs[1:], strict=False)):
+        return []
+    median = np.median(frames, axis=0).astype(np.uint8)
+    seed = refine(camera, median, height, strict=True)
+    if seed is None:
+        return []
+    guide = seed[0]
+    edge = guide.xy[1] - guide.xy[0]
+    u = edge / np.linalg.norm(edge)
+    v = np.array([-u[1], u[0]])
+    # 透视校正用 1 mm 网格。半格移位重新采样，避免真实边沿落在两个格点之间。
+    samples = []
+    offsets = (np.zeros(2), 0.5 * (u + v), 0.5 * u, 0.5 * v)
+    for frame in frames:
+        current = None
+        # 首轮优先对比度，歧义时再加入距引导中心的惩罚。仍须通过完全相同的边缘检查。
+        for centered, delta in product((False, True), offsets):
+            fit = refine(
+                camera, frame, height, replace(guide, xy=guide.xy + delta), strict=True, centered=centered
+            )
+            if fit is not None and np.linalg.norm(_align(fit[0].xy, guide.xy) - guide.xy, axis=1).max() <= 4:
+                current = fit[0]
+                break
+        samples.append(current)
+    return samples
 
 
 def _seam(gray, centre, axis, short):
@@ -337,6 +413,34 @@ def _split(camera, gray, points):
     return []
 
 
+def _triad(pixels, contour):
+    """紧贴的三块可能只有两个距离峰。要求三个明显凹口，并用多起点求三个紧凑区域。"""
+    try:
+        defects = cv2.convexityDefects(contour, cv2.convexHull(contour, returnPoints=False))
+    except cv2.error:
+        return None
+    if defects is None or np.count_nonzero(defects[:, 0, 3] >= 3 * 256) < 3:
+        return None
+    centre = pixels.mean(0)
+    best, cost = None, np.inf
+    for turn in np.arange(4) * np.pi / 6:
+        angles = np.arange(3) * 2 * np.pi / 3 + turn
+        seeds = centre + np.column_stack((np.sin(angles), np.cos(angles))) * 15
+        for _ in range(10):
+            dist = ((pixels[:, None] - seeds) ** 2).sum(axis=2)
+            label = dist.argmin(axis=1)
+            if np.bincount(label, minlength=3).min() < 0.2 * len(pixels):
+                break
+            new = np.array([pixels[label == i].mean(0) for i in range(3)])
+            error = ((pixels - new[label]) ** 2).sum()
+            if error < cost:
+                best, cost = new, error
+            if np.max(abs(new - seeds)) < 0.05:
+                break
+            seeds = new
+    return best
+
+
 def _cluster(camera: rc.TopCalibration, gray: np.ndarray, contour: np.ndarray) -> list[np.ndarray]:
     """在腐蚀之前复核贴靠的两三块。只凭面积或长宽比不拆分。"""
     x, y, w, h = cv2.boundingRect(contour)
@@ -390,6 +494,10 @@ def _cluster(camera: rc.TopCalibration, gray: np.ndarray, contour: np.ndarray) -
             or _fine_seam(gray, centre, axis, short)
         ):
             guesses.append(centre + np.array([[-0.25], [0.25]]) * long * axis)
+    if len(pixels) >= 1400 and long <= 1.6 * short:
+        triad = _triad(pixels, contour)
+        if triad is not None:
+            guesses.insert(0, triad)
     for guess in guesses:
         xy = rc.plane(camera, guess, 10)
         dist = np.linalg.norm(xy[:, None] - xy, axis=2) + np.eye(len(xy)) * 100
@@ -421,9 +529,16 @@ def blobs(camera, gray, rim):
     cv2.fillConvexPoly(mask, np.rint(rim.pixels).astype(np.int32), 1)
     threshold = np.clip(0.42 * np.percentile(gray[mask > 0], 65), 45, 84)
     dark = mask & (gray < threshold)
-    points, unknown = [], []
+    points, unknown = [], interior.weak_occupancy(gray, mask, threshold)
     # 保留原始外轮廓，在腐蚀容易切断细连接时先做整组复核。
+    border = mask - cv2.erode(mask, np.ones((5, 5), np.uint8))
     for contour in cv2.findContours(dark, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
+        # 先检查裁剪，避免把被掩膜切成近似正方形的残块送入分组或单块拟合。
+        if np.any(border[contour[:, 0, 1], contour[:, 0, 0]]):
+            if cv2.contourArea(contour) >= 60:
+                unknown.append(cv2.boundingRect(contour))
+            cv2.drawContours(dark, [contour], 0, 0, cv2.FILLED)
+            continue
         centres = _cluster(camera, gray, contour)
         if centres:
             points.extend(centres)
@@ -519,8 +634,10 @@ class Reading:
     unknown: list
     markers: MarkerEvidence
     outside_stable: bool = True
+    inside_stable: bool = True
     frame_modes: tuple[str, ...] = ()
     outside_pairs: int = 0
+    packed_sizes: tuple[int, ...] = ()
     partial_count: int = 0
     near_rim: tuple = ()
 
@@ -594,18 +711,63 @@ def _partial_edge(camera: rc.TopCalibration, gray: np.ndarray, rim: Rim, box: tu
         return None
     xy = rc.plane(camera, cv2.boxPoints(rect), 20)
     sides = np.linalg.norm(xy - np.roll(xy, 1, axis=0), axis=1)
-    if not (7 <= sides.min() < 17 and 16 <= sides.max() <= 26 and sides.min() < 0.77 * sides.max()):
+    if not (7 <= sides.min() <= 26 and 16 <= sides.max() <= 28):
         return None
     for i, (a, b) in enumerate(zip(rim.pixels, np.roll(rim.pixels, -1, axis=0), strict=True)):
         axis = (b - a) / np.linalg.norm(b - a)
         normal = np.array([-axis[1], axis[0]])
         distances = (p[:, 0] - a) @ normal * np.sign((rim.pixels.mean(0) - a) @ normal)
-        if not 0 <= distances.min() <= 7:
+        clipped = -1 <= distances.min() <= 2
+        narrow = sides.min() < 17 and sides.min() < 0.77 * sides.max()
+        if not clipped and not (narrow and 0 <= distances.min() <= 7):
             continue
         along = (p[distances < distances.min() + 2, 0] - a) @ axis
         if len(along) >= 9 and np.ptp(along) >= 12:
             return i
     return None
+
+
+def _preview_pair(camera, gray, contour):
+    """只读预览。用整组投影补查浅接缝，不将估计点传入规划器。"""
+    from .cluster_fit import _refit_pair
+
+    x, y, w, h = cv2.boundingRect(contour)
+    if min(x, y) < 3 or x + w >= gray.shape[1] - 2 or y + h >= gray.shape[0] - 2 or max(w, h) > 96:
+        return []
+    seeds = _cluster(camera, gray, contour)
+    if len(seeds) == 2:
+        refined = _refit_pair(camera, gray, contour, seeds)
+        if refined:
+            return [c.top_mm[:2] for c in refined]
+        return list(rc.plane(camera, np.array(seeds), 10))
+    # 两块平行贴紧时没有明显凹口。只接受中间突变、两侧亮度各自稳定的暗色区域。
+    rect = cv2.minAreaRect(contour)
+    short, long = sorted(rect[1])
+    if short < 12 or not 1.65 * short <= long <= 2.35 * short:
+        return []
+    sides = np.roll(cv2.boxPoints(rect), -1, axis=0) - cv2.boxPoints(rect)
+    axis = sides[np.linalg.norm(sides, axis=1).argmax()] / long
+    centre = np.array(rect[0])
+    across = np.array([-axis[1], axis[0]])
+    pos = (
+        centre
+        + np.arange(-9, 10)[:, None, None] * axis
+        + np.linspace(-0.32, 0.32, 21)[:, None] * short * across
+    )
+    v = cv2.remap(gray, pos.astype(np.float32), None, cv2.INTER_LINEAR).astype(float)
+    left, right = v[:5].mean(0), v[-5:].mean(0)
+    # 横向分区平均可抑制 JPEG 噪声，且分界必须跨过大部分短边。
+    delta = (right - left).reshape(7, 3).mean(1)
+    if max((delta >= 2).mean(), (delta <= -2).mean()) < 0.8 or abs(delta.mean()) < 4:
+        return []
+    levels = v.mean(1)
+    if max(np.ptp(levels[:5]), np.ptp(levels[-5:])) > 2 or np.max(
+        abs(levels[7:14] - levels[4:11])
+    ) < 0.7 * abs(delta.mean()):
+        return []
+    guess = centre + np.array([[-0.25], [0.25]]) * long * axis
+    cubes = _refit_pair(camera, gray, contour, guess)
+    return [c.top_mm[:2] for c in cubes]
 
 
 def _paired_tops(camera: rc.TopCalibration, gray: np.ndarray, contour: np.ndarray) -> list[np.ndarray]:
@@ -718,11 +880,70 @@ def _near_rim(
     return rc.project(camera, xy, camera.table_d_m * 1000 + 20)[0]
 
 
+def _packed_estimate(camera, gray, contour):
+    """只读计数。用整片外轮廓验证一排三块或紧凑四块，禁止生成可执行目标。"""
+    from .cluster_fit import _optimize, _quality
+
+    x, y, w, h = cv2.boundingRect(contour)
+    if min(x, y) < 3 or x + w >= gray.shape[1] - 2 or y + h >= gray.shape[0] - 2 or max(w, h) > 120:
+        return []
+    try:
+        dips = cv2.convexityDefects(contour, cv2.convexHull(contour, returnPoints=False))
+    except cv2.error:
+        return []
+    if dips is None or np.count_nonzero(dips[:, 0, 3] >= 2.5 * 256) < 2:
+        return []
+    rect = cv2.minAreaRect(contour)
+    poly = cv2.boxPoints(rect)
+    edges = np.roll(poly, -1, axis=0) - poly
+    short, long = sorted(rect[1])
+    axis = edges[np.linalg.norm(edges, axis=1).argmax()] / long
+    plane = rc.plane(camera, poly, 10)
+    a, b = sorted(np.linalg.norm(plane - np.roll(plane, 1, axis=0), axis=1)[:2])
+    if 16 <= a <= 31 and 55 <= b <= 82:
+        seeds = rect[0] + np.array([[-1], [0], [1]]) * long / 3 * axis
+    elif 36 <= a <= 49 and b <= 51 and long <= 1.22 * short:
+        axes = np.array([axis, [-axis[1], axis[0]]])
+        seeds = rect[0] + np.array([[-1, -1], [-1, 1], [1, -1], [1, 1]]) @ axes * (long + short) / 8
+    else:
+        return []
+    origin = np.array([x - 12, y - 12])
+    mask = np.zeros((h + 24, w + 24), np.uint8)
+    cv2.drawContours(mask, [contour], 0, 1, -1, offset=tuple(-origin))
+    mask[12 : 12 + h, 12 : 12 + w] &= gray[y : y + h, x : x + w] < 60
+    pts = cv2.findNonZero(mask)[:, 0] + origin
+    for _ in range(7):
+        labels = np.argmin(np.linalg.norm(pts[:, None] - seeds, axis=2), axis=1)
+        if np.bincount(labels, minlength=len(seeds)).min() < 0.65 * len(pts) / len(seeds):
+            return []
+        seeds = np.array([pts[labels == i].mean(0) for i in range(len(seeds))])
+    initial = rc.plane(camera, seeds, 10)
+    xy, _, models = _optimize(camera, initial, origin, mask)
+    iou, quality = _quality(mask, models)
+    if iou < 0.90 or len(quality) != len(seeds) or np.linalg.norm(xy - initial, axis=1).max() > 3:
+        return []
+    if any(rms >= 1.25 or cover < 0.9 or visible < 0.4 for rms, cover, visible in quality):
+        return []
+    gaps = np.linalg.norm(xy[:, None] - xy, axis=2) + 100 * np.eye(len(xy))
+    if gaps.min() < 18.5 or gaps.min(1).max() > 29:
+        return []
+    return list(xy)
+
+
 def measure(camera, image, height, guide=None, *, use_aruco: bool = False):
     detection, evidence = _locate(camera, image, height, guide, use_aruco=use_aruco)
     if detection is None:
         return None
     rim, cutoff, _ = detection
+    return _read_blocks(camera, image, rim, cutoff, evidence)
+
+
+def read_locked(camera, image, rim):
+    # 只保留框位。当前帧重新提取暗区、遮挡、方块和贴边风险。
+    return _read_blocks(camera, image, rim, (False,) * 4, MarkerEvidence("edges", []))
+
+
+def _read_blocks(camera, image, rim, cutoff, evidence):
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
     # 二维码不能计为方块。保留原始帧供显示和保存。
     if evidence.quads:
@@ -735,6 +956,7 @@ def measure(camera, image, height, guide=None, *, use_aruco: bool = False):
     cutoff = tuple(flag or i in partial for i, flag in enumerate(cutoff))
     outside = []
     pairs = 0
+    packed = []
     near = []
     for cube in candidates(camera, image):
         if rim.clearance(cube.top_mm) < -20:
@@ -756,8 +978,16 @@ def measure(camera, image, height, guide=None, *, use_aruco: bool = False):
         ):
             outside.append(cube.pixel)
         if cube is None:
-            pair = _outside_pair(camera, gray, contour)
-            centres = [c.top_mm[:2] for c in pair] or _paired_tops(camera, gray, contour)
+            centres = []
+            if 1600 <= cv2.contourArea(contour) <= 3600 and _separate(contour, rim):
+                centres = _packed_estimate(camera, gray, contour)
+            if not centres:
+                centres = [c.top_mm[:2] for c in _outside_pair(camera, gray, contour)]
+            # 先做整组拟合，避免相邻帧在凹口分割和联合拟合的两个中心之间跳变。
+            if not centres and 850 <= cv2.contourArea(contour) <= 2700 and _separate(contour, rim):
+                centres = _preview_pair(camera, gray, contour)
+            if not centres:
+                centres = _paired_tops(camera, gray, contour)
             if not centres:
                 continue
             gaps = [rim.clearance(p) for p in centres]
@@ -769,7 +999,10 @@ def measure(camera, image, height, guide=None, *, use_aruco: bool = False):
             if all(all(np.linalg.norm(c - p) > 12 for p in outside) for c in pixels):
                 near.extend(p for p, gap in zip(pixels, gaps, strict=True) if gap >= -20)
                 outside.extend(pixels)
-                pairs += 1
+                if len(centres) == 2:
+                    pairs += 1
+                else:
+                    packed.append(len(centres))
     return Reading(
         rim,
         cutoff,
@@ -778,6 +1011,7 @@ def measure(camera, image, height, guide=None, *, use_aruco: bool = False):
         unknown,
         evidence,
         outside_pairs=pairs,
+        packed_sizes=tuple(sorted(packed)),
         partial_count=len(partial),
         near_rim=tuple(near),
     )
@@ -791,27 +1025,30 @@ def _match(a, b):
 
 
 def consistent(a, b):
-    return (
-        np.max(np.linalg.norm(_align(a.rim.pixels, b.rim.pixels) - b.rim.pixels, axis=1)) <= 6
-        and _match(a.inside, b.inside)
-        and bool(a.unknown) == bool(b.unknown)
-    )
+    return _same_rim(a, b) and _match(a.inside, b.inside) and bool(a.unknown) == bool(b.unknown)
 
 
-def burst(camera, frames, height, *, use_aruco: bool = False):
-    """每次从新原图初始化。共用搜索起点，每帧仍须找到四边和对应的方块。"""
+def burst(camera, frames, height, *, use_aruco: bool = False, locked=None):
+    """逐帧检查占用。已验证的静态框无需重复全图搜索。"""
     if not frames:
         raise ValueError("没有可复核的原图")
     thumbs = [_thumbnail(frame) for frame in frames]
     if len(thumbs) >= 3 and sum(_moving(a, b) for a, b in zip(thumbs, thumbs[1:], strict=False)) >= 2:
         raise ValueError("连续帧画面变化过大，暂不判断框内外。")
-    seed = next(
-        (hit[0] for f in frames if (hit := _locate(camera, f, height, use_aruco=use_aruco)[0]) is not None),
-        None,
-    )
-    if seed is None:
-        raise ValueError("六帧未找到完整白框，请检查画面。")
-    rows = [measure(camera, f, height, seed, use_aruco=use_aruco) for f in frames]
+    if locked is not None and not use_aruco:
+        rows = [read_locked(camera, f, r) for f, r in zip(frames, locked.samples, strict=True)]
+    else:
+        seed = next(
+            (
+                hit[0]
+                for f in frames
+                if (hit := _locate(camera, f, height, use_aruco=use_aruco)[0]) is not None
+            ),
+            None,
+        )
+        if seed is None:
+            raise ValueError("六帧未找到完整白框，请检查画面。")
+        rows = [measure(camera, f, height, seed, use_aruco=use_aruco) for f in frames]
     hits = [r for r in rows if r is not None]
     if len(hits) != len(frames):
         raise ValueError(f"仅 {len(hits)}/{len(frames)} 帧找到白框，结果待复核。")
@@ -821,8 +1058,19 @@ def burst(camera, frames, height, *, use_aruco: bool = False):
     corners = np.array([_align(r.rim.pixels, last.rim.pixels) for r in hits])
     median = np.median(corners, axis=0)
     spread = np.linalg.norm(corners[:, None] - corners, axis=3).max()
-    flags = tuple(sum(row.cutoff[i] for row in hits) > len(hits) / 2 for i in range(4))
-    outside_stable = all(_match(a.outside, b.outside) for i, a in enumerate(hits) for b in hits[:i])
+    # _align 可能改变起点及环绕方向，按边中点配对遮挡标志。
+    flags_by_edge = []
+    for row, aligned in zip(hits, corners, strict=True):
+        mid = (row.rim.pixels + np.roll(row.rim.pixels, -1, axis=0)) / 2
+        ref = (aligned + np.roll(aligned, -1, axis=0)) / 2
+        indices = np.argmin(np.linalg.norm(ref[:, None] - mid, axis=2), axis=1)
+        flags_by_edge.append([row.cutoff[i] for i in indices])
+    flags = tuple(bool(flag) for flag in np.any(flags_by_edge, axis=0))
+    outside_stable = all(
+        _match(a.outside, b.outside) and a.packed_sizes == b.packed_sizes
+        for i, a in enumerate(hits)
+        for b in hits[:i]
+    )
     return replace(
         last,
         rim=replace(last.rim, pixels=median),
@@ -843,10 +1091,132 @@ def _moving(a: np.ndarray, b: np.ndarray) -> bool:
     return np.count_nonzero(cv2.absdiff(a, b) > 18) > 0.006 * a.size
 
 
+def _same_rim(a, b):
+    return np.max(np.linalg.norm(_align(a.rim.pixels, b.rim.pixels) - b.rim.pixels, axis=1)) <= 6
+
+
+def _smooth_confirmed(old, current):
+    """只平滑本帧已一一匹配的位置，按上次顺序编号，绝不补上丢失目标。"""
+    if not len(old):
+        return current
+    indices = np.linalg.norm(old[:, None] - current, axis=2).argmin(axis=1)
+    return 0.5 * old + 0.5 * current[indices]
+
+
+LOCK_MM = 5.0
+
+
+class RimLock:
+    """只读视图的固定框位。逐帧沿四条边的法线量位移，永远对照初始帧。"""
+
+    def __init__(self, camera, frame, rim):
+        self.rim = rim
+        self.camera = camera
+        edge = np.roll(rim.xy, -1, axis=0) - rim.xy
+        unit = edge / np.linalg.norm(edge, axis=1)[:, None]
+        normal = np.column_stack((-unit[:, 1], unit[:, 0]))
+        centers = rim.xy[:, None] + np.linspace(0.12, 0.88, 24)[:, None] * edge[:, None]
+        offsets = np.arange(-15, 16)
+        # 向框外多取 4 mm，减少新投放黑块对内沿的干扰。
+        outward = np.sign(normal[0] @ (centers[0].mean(0) - rim.xy.mean(0)))
+        grid = centers[:, :, None] + normal[:, None, None] * (offsets[:, None] + outward * 4)
+        self.grid = (
+            rc.project(camera, grid, rim.height_mm + camera.table_d_m * 1000)
+            .reshape(-1, 31, 2)
+            .astype(np.float32)
+        )
+        self.reference = self._profiles(frame)[:, :, 9:22]
+        # 刚体小位移在各条法线上的投影，同时估计平移和绕中心的转角。
+        radius = centers - rim.xy.mean(0)
+        lever = radius[:, :, 0] * normal[:, None, 1] - radius[:, :, 1] * normal[:, None, 0]
+        self.design = np.dstack((np.broadcast_to(normal[:, None], centers.shape), lever))
+
+    def _profiles(self, frame):
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        return cv2.remap(gray, self.grid, None, cv2.INTER_LINEAR).reshape(4, 24, 31).astype(np.float32)
+
+    def estimate(self, frame):
+        """返回相对初始四角的位移向量，单位 mm。单边丢失、被遮挡或位移不符合刚体时返回 None。"""
+        strips = self._profiles(frame)
+        samples = np.lib.stride_tricks.sliding_window_view(strips, 13, axis=2)
+        ref = self.reference
+        # 不把黑块边缘、黑色画外区域当作白框。亮度去均值以抵消轻微曝光变化。
+        valid = (samples.min(-1) > 70) & (ref.min(-1)[:, :, None] > 70)
+        a = ref - ref.mean(-1, keepdims=True)
+        b = samples - samples.mean(-1, keepdims=True)
+        scale = np.sqrt((a * a).sum(-1)[:, :, None] * (b * b).sum(-1))
+        corr = (a[:, :, None] * b).sum(-1) / np.maximum(scale, 1)
+        corr[~valid] = -1
+        offset = corr.argmax(-1).astype(float) - 9
+        keep = (corr.max(-1) >= 0.78) & (np.ptp(ref, axis=-1) >= 7)
+        for step in range(3):
+            if keep.sum(1).min() < 6 or keep.sum() < 42:
+                return None
+            params, _, rank, _ = np.linalg.lstsq(self.design[keep], offset[keep], rcond=None)
+            if rank != 3:
+                return None
+            error = np.abs(self.design @ params - offset)
+            keep &= error <= max(2.5 if step == 0 else 1.25, 2.5 * np.median(error[keep]))
+        if keep.sum(1).min() < 6 or keep.sum() < 42 or np.percentile(error[keep], 90) > 1.6:
+            return None
+        corners = self.rim.xy - self.rim.xy.mean(0)
+        delta = params[:2] + params[2] * np.column_stack((-corners[:, 1], corners[:, 0]))
+        return delta
+
+    def track(self, camera, frame, height):
+        if camera is not self.camera or height != self.rim.height_mm:
+            return None
+        delta = self.estimate(frame)
+        d = None if delta is None else float(np.linalg.norm(delta, axis=1).max())
+        if d is None or d > LOCK_MM:
+            return None
+        xy = self.rim.xy + delta
+        px = rc.project(camera, xy, camera.table_d_m * 1000 + height)
+        return d, Rim(px, xy, height)
+
+
+@dataclass
+class LockedBurst:
+    lock: RimLock
+    shifts: list[float]
+    samples: list[Rim]
+    reused: bool
+
+
+def confirm_lock(camera, frames, height, previous=None):
+    """仅用于只读复核。建锁须两帧都有四边，沿用时逐帧验证原始模板，绝不递推。"""
+    if len(frames) < 2:
+        return None
+    lock = previous
+    if lock is None:
+        seed = refine(camera, frames[0], height)
+        if seed is None:
+            return None
+        first = refine(camera, frames[0], height, seed[0])
+        second = refine(camera, frames[1], height, seed[0])
+        if first is None or second is None or min(first[2], second[2]) < 40:
+            return None
+        try:
+            first[0].check(second[0], LOCK_MM)
+        except ValueError:
+            return None
+        lock = RimLock(camera, frames[0], first[0])
+    shifts = []
+    samples = []
+    for frame in frames:
+        tracked = lock.track(camera, frame, height)
+        if tracked is None:
+            return None
+        shifts.append(tracked[0])
+        samples.append(tracked[1])
+    return LockedBurst(lock, shifts, samples, previous is not None)
+
+
 class Tracker:
     """只供预览。新位置连续出现两帧才切换，短时丢失只画过期框，不输出旧计数。"""
 
-    def __init__(self, *, use_aruco: bool = False):
+    def __init__(self, *, use_aruco: bool = False, enable_lock=True):
+        self.enable_lock = enable_lock and not use_aruco
         self.use_aruco = use_aruco
         self.previous_frame = None
         self.anchor = None
@@ -854,30 +1224,60 @@ class Tracker:
         self.last = self.pending = None
         self.when = self.pending_since = -np.inf
 
+        self.lock = None
+        self.shift_mm = None
+        self.fit_calls = 0
+
+    def reset(self):
+        self.lock = self.last = self.pending = self.anchor = None
+        self.shift_mm = None
+
     def update(self, camera, frame, height):
         now = monotonic()
         current = _thumbnail(frame)
         self.moving = self.previous_frame is not None and _moving(self.previous_frame, current)
         self.previous_frame = current
+        if self.lock is not None:
+            tracked = self.lock.track(camera, frame, height)
+            if tracked is None:
+                self.reset()
+            elif self.moving:
+                self.shift_mm = tracked[0]
+                # 画面其他位置有运动，保留已核实的框位，不沿用任何计数。
+                self.last = self.pending = None
+                return None, False
+            else:
+                self.shift_mm, measured = tracked
+                fresh = read_locked(camera, frame, measured)
+                # 用轻量位移修正当前帧的分类掩膜，显示位置锁在初始框，防止边线闪跳。
+                return self.accept(replace(fresh, rim=self.lock.rim), now)
         if self.moving:
-            self.last = self.pending = self.anchor = None
+            self.reset()
             return None, False
         if now - self.when > 0.45:
             self.last = None
         prior = self.last or (self.pending if now - self.pending_since <= 0.45 else None)
-        # 静止时和六帧复核使用相同的搜索起点。每帧重找四边，不递推上帧的像素取整误差。
         guide = self.anchor if prior else None
         fresh = measure(camera, frame, height, guide, use_aruco=self.use_aruco)
+        self.fit_calls += 1
         if fresh is None and guide is not None:
             fresh = measure(camera, frame, height, use_aruco=self.use_aruco)
+            self.fit_calls += 1
             guide = None
         if fresh is None:
             self.anchor = None
-        elif (
-            guide is None
-            or np.linalg.norm(_align(fresh.rim.pixels, guide.pixels) - guide.pixels, axis=1).max() > 6
-        ):
+        elif guide is None or not _same_rim(fresh, prior):
             self.anchor = fresh.rim
+        if self.enable_lock and fresh is not None and prior is not None and guide is not None:
+            try:
+                prior.rim.check(fresh.rim, LOCK_MM)
+            except ValueError:
+                self.last = self.pending = None
+            else:
+                candidate = RimLock(camera, frame, fresh.rim)
+                if candidate.track(camera, frame, height) is not None:
+                    self.shift_mm = 0.0
+                    self.lock = candidate
         return self.accept(fresh, now)
 
     def accept(self, fresh, now):
@@ -885,22 +1285,40 @@ class Tracker:
             self.last = None
         if now - self.pending_since > 0.45:
             self.pending = None
-        if fresh is not None and self.last is not None and consistent(self.last, fresh):
+        if fresh is not None and self.last is not None and _same_rim(self.last, fresh):
             previous = self.last
             old = _align(self.last.rim.pixels, fresh.rim.pixels)
             fresh = replace(
                 fresh,
                 rim=replace(fresh.rim, pixels=0.75 * old + 0.25 * fresh.rim.pixels),
             )
-        elif fresh is None or self.pending is None or not consistent(self.pending, fresh):
+        elif fresh is None or self.pending is None or not _same_rim(self.pending, fresh):
             self.pending, self.pending_since = fresh, now
             return self.last, False
         else:
             previous = self.pending
-        # 框外一次漏检只让框外计数进入待复核，保留本帧已识别的框口和内部标记。
-        fresh = replace(fresh, outside_stable=_match(previous.outside, fresh.outside))
+        # 框内和框外分别确认。未确认的一侧不显示点位，也不清除另一侧或框沿。
+        inside_ok = (
+            _match(previous.inside, fresh.inside)
+            and bool(previous.unknown) == bool(fresh.unknown)
+            and previous.partial_count == fresh.partial_count
+        )
+        outside_ok = _match(previous.outside, fresh.outside) and previous.packed_sizes == fresh.packed_sizes
         self.last, self.when, self.pending = fresh, now, None
-        return fresh, True
+        inside = _smooth_confirmed(previous.inside, fresh.inside) if inside_ok else _points([])
+        outside, near = fresh.outside, fresh.near_rim
+        if outside_ok and len(outside):
+            outside = _smooth_confirmed(previous.outside, fresh.outside)
+            # 紫圈跟随本帧的近框判断，不平滑净空或风险标志。
+            near = tuple(outside[np.linalg.norm(outside - p, axis=1).argmin()] for p in fresh.near_rim)
+        return replace(
+            fresh,
+            inside=inside,
+            inside_stable=inside_ok,
+            outside=outside,
+            near_rim=near,
+            outside_stable=outside_ok,
+        ), True
 
 
 def overlay(image, row, valid):
@@ -960,8 +1378,8 @@ def overlay(image, row, valid):
             cv2.circle(
                 view,
                 p,
-                11 if row.outside_pairs or close else 20,
-                (233, 90, 235) if close else (115, 248, 96),
+                11 if row.outside_pairs or row.packed_sizes or close else 20,
+                (233, 90, 235) if close else ((0, 185, 255) if row.packed_sizes else (115, 248, 96)),
                 2,
                 cv2.LINE_AA,
             )

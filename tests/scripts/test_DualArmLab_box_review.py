@@ -337,7 +337,7 @@ def test_rotated_solid_bar_without_seam_is_not_a_cluster(angle):
     assert not review._cluster(cam, gray, contour)
 
 
-def test_preview_reuses_search_seed_but_measures_every_frame(monkeypatch):
+def test_unlocked_preview_reuses_search_seed_but_measures_every_frame(monkeypatch):
     cam, frame = sample()
     row = review.measure(cam, frame, 42)
     guides = []
@@ -347,8 +347,94 @@ def test_preview_reuses_search_seed_but_measures_every_frame(monkeypatch):
         return review.replace(row, rim=review.replace(row.rim, pixels=row.rim.pixels + len(guides)))
 
     monkeypatch.setattr(review, "measure", measure)
-    tracker = review.Tracker()
+    tracker = review.Tracker(enable_lock=False)
     for _ in range(3):
         tracker.update(cam, frame, 42)
     assert len(guides) == 3 and guides[0] is None
     assert guides[1] is not None and guides[2] is guides[1]
+
+
+def test_inside_flicker_does_not_clear_confirmed_rim_or_outside():
+    cam, frame = sample()
+    hit = review.measure(cam, frame, 42)
+    full = review.replace(hit, outside=np.array([[420.0, 245.0]]))
+    missing = review.replace(full, inside=np.empty((0, 2)), unknown=[(290, 210, 40, 40)])
+    tracker = review.Tracker()
+    tracker.accept(full, 0)
+    assert tracker.accept(full, 0.05)[1]
+    for i, entry in enumerate((missing, full, missing, full), 2):
+        row, valid = tracker.accept(entry, i * 0.05)
+        assert valid and row.outside_stable and len(row.outside) == 1
+        assert not row.inside_stable and not len(row.inside)
+    row, valid = tracker.accept(full, 0.35)
+    assert valid and row.inside_stable and len(row.inside) == 1
+
+
+def test_preview_ignores_unmarked_bar_and_tracks_confirmed_pairs():
+    cam, _ = sample()
+    gray = np.full((480, 640), 175, np.uint8)
+    gray[220:246, 325:377] = 18
+    contour = cv2.findContours(np.uint8(gray < 60), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0][0]
+    assert not review._preview_pair(cam, gray, contour)
+    old = np.array([[100.0, 101.0], [130.0, 100.0]])
+    new = np.array([[131.0, 102.0], [100.0, 99.0]])
+    np.testing.assert_allclose(review._smooth_confirmed(old, new), [[100.0, 100.0], [130.5, 101.0]])
+
+
+def test_refit_checks_every_image_and_never_fills_a_missing_rim(monkeypatch):
+    cam, frame = sample()
+    rim = review.measure(cam, frame, 42).rim
+    frames = [frame.copy() for _ in range(6)]
+    frames[2][0, 0] = 1
+
+    def refit(camera, image, height, guide=None, **kwargs):
+        assert kwargs["strict"]
+        return None if image is frames[2] else (rim, (), 60.0)
+
+    monkeypatch.setattr(review, "refine", refit)
+    rows = review.refit_series(cam, frames, 42)
+    assert [r is not None for r in rows] == [True, True, False, True, True, True]
+    frames[2][:] = 0
+    assert not review.refit_series(cam, frames, 42)
+
+
+def test_lock_only_reuses_edges_and_rechecks_contents(monkeypatch):
+    cam, frame = sample()
+    tracker = review.Tracker()
+    tracker.update(cam, frame, 42)
+    assert tracker.update(cam, frame, 42)[1] and tracker.lock is not None
+    first = tracker.lock
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("静止时不应重新拟合框沿")
+
+    monkeypatch.setattr(review, "refine", unexpected)
+    assert review.confirm_lock(cam, [frame] * 6, 42, first).reused
+    empty = render(cam, [], np.array([245.0, -44.0]))
+    for _ in range(4):
+        row, valid = tracker.update(cam, empty, 42)
+    assert valid and tracker.lock is first and len(row.inside) == 0 and row.inside_stable
+    assert tracker.fit_calls == 2
+
+
+def test_lock_measures_from_fixed_anchor_and_rejects_drift_rotation_or_lost_edge():
+    cam, frame = sample()
+    first = review.confirm_lock(cam, [frame] * 6, 42)
+    assert first is not None
+    lock = first.lock
+
+    def shift(px):
+        return cv2.warpAffine(frame, np.float32([[1, 0, px], [0, 1, 0]]), (640, 480))
+
+    for x in (1, 2, 4):
+        assert lock.track(cam, shift(x), 42) is not None
+    assert lock.track(cam, shift(12), 42) is None
+    rotated = cv2.warpAffine(frame, cv2.getRotationMatrix2D((320, 240), 10, 1), (640, 480))
+    assert lock.track(cam, rotated, 42) is None
+    assert lock.track(cam, frame, 40) is None
+    blank = np.full_like(frame, 155)
+    assert review.confirm_lock(cam, [frame] * 5 + [blank], 42, lock) is None
+    missing = frame.copy()
+    missing[150:214] = 155
+    assert lock.track(cam, missing, 42) is None
+    assert review.confirm_lock(cam, [frame] * 4 + [shift(12), frame], 42, lock) is None
