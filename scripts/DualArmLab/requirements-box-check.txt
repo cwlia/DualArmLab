@@ -1,0 +1,5 @@
+# 单独环境只安装一个 OpenCV 发行包，需要桌面 GUI。
+numpy>=2,<3
+opencv-python>=4.10,<5
+Pillow>=10.1
+PyYAML>=6

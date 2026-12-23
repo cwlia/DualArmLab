@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# 主摄只读复核。默认使用独立的 uv 环境，避免和训练用的 headless OpenCV 冲突。
+set -eu
+cd "$(dirname "$0")/.."
+# 兼容已有的 C01 本地环境，其他电脑可直接用 PATH 中的 uv。
+env_dir="$HOME/Work/DualArmLab/environment"
+if ! command -v uv >/dev/null 2>&1 && [ -x "$env_dir/bin/uv" ]; then
+    export PATH="$env_dir/bin:$PATH"
+    export UV_CACHE_DIR="${UV_CACHE_DIR:-$env_dir/cache/uv}"
+    export UV_PYTHON_INSTALL_DIR="${UV_PYTHON_INSTALL_DIR:-$env_dir/python}"
+fi
+if command -v uv >/dev/null 2>&1; then
+    exec uv run --no-project --python 3.12 --with-requirements scripts/DualArmLab/requirements-box-check.txt -m scripts.DualArmLab.box_check "$@"
+fi
+if command -v python >/dev/null 2>&1 && python -c 'import sys, cv2, numpy, yaml, PIL; assert sys.version_info >= (3, 12)' 2>/dev/null; then
+    exec python -m scripts.DualArmLab.box_check "$@"
+fi
+echo "请安装 uv，或按 docs/DualArmLab/box-check.md 配置 Python 3.12 虚拟环境。" >&2
+exit 1
