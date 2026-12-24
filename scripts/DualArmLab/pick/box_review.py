@@ -529,7 +529,8 @@ def blobs(camera, gray, rim):
     cv2.fillConvexPoly(mask, np.rint(rim.pixels).astype(np.int32), 1)
     threshold = np.clip(0.42 * np.percentile(gray[mask > 0], 65), 45, 84)
     dark = mask & (gray < threshold)
-    points, unknown = [], interior.weak_occupancy(gray, mask, threshold)
+    points, unknown = [], []
+    explained = np.zeros_like(mask)
     # 保留原始外轮廓，在腐蚀容易切断细连接时先做整组复核。
     border = mask - cv2.erode(mask, np.ones((5, 5), np.uint8))
     for contour in cv2.findContours(dark, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
@@ -542,6 +543,7 @@ def blobs(camera, gray, rim):
         centres = _cluster(camera, gray, contour)
         if centres:
             points.extend(centres)
+            cv2.drawContours(explained, [contour], 0, 1, -1)
             cv2.drawContours(dark, [contour], 0, 0, cv2.FILLED)
     # 先切断角部窄连接，再分别恢复轮廓。避免中值模糊把细缝填满。
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
@@ -556,11 +558,13 @@ def blobs(camera, gray, rim):
         centres = _split(camera, gray, pts)
         if centres:
             points.extend(centres)
+            explained |= part
         else:
             unknown.append(cv2.boundingRect(pts))
     for contour in cv2.findContours(residual, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
         if cv2.contourArea(contour) >= 100:
             unknown.append(cv2.boundingRect(contour))
+    unknown.extend(b for b in interior.weak_occupancy(gray, mask, threshold, explained) if b not in unknown)
     return points, unknown
 
 
@@ -1109,7 +1113,7 @@ LOCK_MM = 5.0
 class RimLock:
     """只读视图的固定框位。逐帧沿四条边的法线量位移，永远对照初始帧。"""
 
-    def __init__(self, camera, frame, rim):
+    def __init__(self, camera, frame, rim, *, reference: np.ndarray | None = None):
         self.rim = rim
         self.camera = camera
         edge = np.roll(rim.xy, -1, axis=0) - rim.xy
@@ -1125,7 +1129,7 @@ class RimLock:
             .reshape(-1, 31, 2)
             .astype(np.float32)
         )
-        self.reference = self._profiles(frame)[:, :, 9:22]
+        self.reference = self._profiles(frame)[:, :, 9:22] if reference is None else reference
         # 刚体小位移在各条法线上的投影，同时估计平移和绕中心的转角。
         radius = centers - rim.xy.mean(0)
         lever = radius[:, :, 0] * normal[:, None, 1] - radius[:, :, 1] * normal[:, None, 0]

@@ -1,6 +1,7 @@
 """主摄白框与方块只读复核。默认演示，不连接机械臂。"""
 
 import argparse
+import hashlib
 import json
 import os
 import sys
@@ -58,6 +59,38 @@ def marker_label(evidence: box_review.MarkerEvidence, modes: tuple[str, ...]) ->
     return "无双码  ·  使用白框边缘"
 
 
+def _lock_digest(info: dict, template: dict) -> str:
+    fields = (
+        "camera_matrix",
+        "distortion_coefficients",
+        "T_board_camera_m",
+        "table_z_mm",
+        "box_rim_height_mm",
+    )
+    payload = [*[info[k] for k in fields], template]
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, allow_nan=False).encode()).hexdigest()
+
+
+def _restore_lock(cam, frames, height, meta: dict):
+    """独立恢复本组现场模板，再用六张原图求当前位移，不复制上次的识别结论。"""
+    record = meta.get("rim_lock")
+    if not isinstance(record, dict) or not isinstance(record.get("template"), dict):
+        raise ValueError("锁框模板缺失，请使用 --no-rim-lock 逐帧复核")
+    data = record["template"]
+    visual.need(record.get("digest") == _lock_digest(meta, data), "锁框模板或标定参数已变化")
+    xy = core.numeric(data["xy_mm"], (4, 2))
+    pixels = core.numeric(data["pixels"], (4, 2))
+    ref = core.numeric(data["profiles"], (4, 24, 13))
+    visual.need(
+        np.all((ref >= 0) & (ref <= 255)) and np.min(np.linalg.norm(xy - np.roll(xy, 1, axis=0), axis=1)) > 0,
+        "锁框模板无效",
+    )
+    rim = scene.Rim(pixels, xy, height)
+    lock = box_review.RimLock(cam, None, rim, reference=ref.astype(np.float32))
+    burst = box_review.confirm_lock(cam, frames, height, lock)
+    return replace(burst, reused=record["reused"]) if burst is not None else None
+
+
 def review(cam, frames, height, tracker=None, *, use_aruco=False, coordinate_frame="board", locked=None):
     if tracker is not None:
         use_aruco = tracker.use_aruco
@@ -88,6 +121,8 @@ def review(cam, frames, height, tracker=None, *, use_aruco=False, coordinate_fra
                         info["error"] = markers.warning + "，等待完整框沿。"
                 return box_review.overlay(raw, row, False), info
         else:
+            if coordinate_frame == "board":
+                info["rim_replay"] = "template_v1" if locked is not None else "independent"
             if locked is not None:
                 info["lock_active"] = True
                 info["rim_lock"] = {
@@ -96,6 +131,13 @@ def review(cam, frames, height, tracker=None, *, use_aruco=False, coordinate_fra
                     "shifts_mm": locked.shifts,
                     "reference_px": locked.lock.rim.pixels.tolist(),
                 }
+                if coordinate_frame == "board":
+                    template = {
+                        "xy_mm": locked.lock.rim.xy.tolist(),
+                        "pixels": locked.lock.rim.pixels.tolist(),
+                        "profiles": locked.lock.reference.tolist(),
+                    }
+                    info["rim_lock"].update(template=template, digest=_lock_digest(info, template))
             row, spread = box_review.burst(cam, frames, height, use_aruco=use_aruco, locked=locked)
             if locked is not None:
                 corners = np.array([r.pixels for r in locked.samples])
@@ -220,11 +262,22 @@ def replay(
             cam = previous_lock.camera
         locked = None
         if tracker.enable_lock:
-            locked = box_review.confirm_lock(cam, frames, height, previous_lock)
-            if locked is None and previous_lock is not None:
-                locked = box_review.confirm_lock(cam, frames, height)
-            previous_lock = locked.lock if locked else None
+            mode = meta.get("rim_replay")
+            if mode == "template_v1":
+                locked = _restore_lock(cam, frames, height, meta)
+            elif mode is None:
+                # 旧记录没有预览模板，只能按历史顺序重新建锁。
+                locked = box_review.confirm_lock(cam, frames, height, previous_lock)
+                if locked is None and previous_lock is not None:
+                    locked = box_review.confirm_lock(cam, frames, height)
+            elif mode != "independent":
+                raise ValueError("不支持的锁框记录版本")
+            previous_lock = locked.lock if locked and mode is None else None
         view, info = review(cam, frames, height, use_aruco=use_aruco, locked=locked)
+        if tracker.enable_lock:
+            info["replay_source"] = meta.get("rim_replay", "legacy_reconstructed")
+            if meta.get("rim_replay") == "template_v1" and locked is None:
+                info["replay_source"] = "template_rejected_independent"
         fits_before = tracker.fit_calls
         preview = [review(cam, [f], height, tracker)[1] for f in frames]
         info["preview_rim_fits"] = tracker.fit_calls - fits_before

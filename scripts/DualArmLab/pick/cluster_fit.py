@@ -202,4 +202,36 @@ def recover(camera, image, rim, known, *, inside_only=False):
             if any(np.linalg.norm(c.top_mm[:2] - v.top_mm[:2]) < SIDE_MM * 0.8 for v in known + extra):
                 raise ValueError("方块重复或遮挡，无法确认数量")
             extra.append(c)
+    if not inside_only:
+        boxes = outside_obstacles(image, [*known, *extra], [rim])
+        unresolved = sorted(set(unresolved) | boxes)
     return extra, unresolved
+
+
+def outside_obstacles(image: np.ndarray, known: list, rims: list) -> set[tuple[int, int, int, int]]:
+    """保留没有单块或联合拟合结果的实心轮廓。没有接缝也不能当空地。"""
+    from .box_review import _separate
+
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    dark = (gray < 60).astype(np.uint8)
+    boxes = set()
+    for contour in cv2.findContours(dark, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
+        x, y, w, h = cv2.boundingRect(contour)
+        area = cv2.contourArea(contour)
+        if area < 270 or min(w, h) < 12 or min(x, y) < 3 or x + w >= 637 or y + h >= 477:
+            continue
+        # 超出组合拟合尺寸的稀疏长轮廓通常来自支架或线缆。仍保留实心长条。
+        if (area > 3100 or max(w, h) > 100) and area < 0.5 * w * h:
+            continue
+        if any(not _separate(contour, rim) for rim in rims):
+            continue
+        hits = [c for c in known if cv2.pointPolygonTest(contour, tuple(map(float, c.pixel)), True) >= -2]
+        if hits and area <= 1350 * len(hits) and max(w, h) <= 48 * len(hits):
+            continue
+        # 排除线缆等窄条。只量该连通轮廓的实际暗像素，不填平空洞。
+        region = np.zeros((h, w), np.uint8)
+        cv2.drawContours(region, [contour], 0, 1, -1, offset=(-x, -y))
+        solid = region & dark[y : y + h, x : x + w]
+        if cv2.distanceTransform(np.pad(solid, 1), cv2.DIST_L2, 5).max() >= 6:
+            boxes.add((x, y, w, h))
+    return boxes

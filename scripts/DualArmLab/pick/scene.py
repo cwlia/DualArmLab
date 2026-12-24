@@ -21,6 +21,9 @@ if TYPE_CHECKING:
     from .plan import Until
 
 
+MIN_GAP = 48.0  # 张爪所需的平面净空，单位 mm。
+
+
 def distance(a: Cube, b: Cube) -> float:
     """同一底座系下的水平距离，单位 mm。"""
     return float(np.linalg.norm(a.top_mm[:2] - b.top_mm[:2]))
@@ -99,6 +102,12 @@ class Scene:
     rim: Rim | None
     extra_rims: tuple[Rim, ...] = ()
     unresolved: tuple[interior.Unresolved, ...] = ()
+    # 在台面及方块顶面反投影像素包围框，取两者凸包作为保守占用范围。
+    obstacles: tuple[np.ndarray, ...] = ()
+
+    def obstacle_gap(self, xy: np.ndarray) -> float:
+        point = tuple(map(float, xy[:2]))
+        return min((-cv2.pointPolygonTest(poly, point, True) for poly in self.obstacles), default=math.inf)
 
     @property
     def inside_label(self) -> str:
@@ -110,6 +119,8 @@ class Scene:
         return f"框内确认 {len(self.inside)} 块，另有不明占用"
 
     def require_resolved(self) -> None:
+        if self.obstacles:
+            raise ValueError("框外有未确认的方块轮廓，暂停投放与计数，请检查贴靠或遮挡")
         if self.unresolved:
             raise ValueError(f"{self.inside_label}，暂停投放与计数，请分开贴靠方块或移除遮挡")
 
@@ -138,9 +149,18 @@ class Scene:
     def share_obstacle(self, fresh: Scene) -> tuple[Scene, Scene]:
         """悬停和抓取只需避开白框。用两次所见的全部轮廓重新划分框内外，保留原方块对象。"""
         rims = self.rims + fresh.rims
+        obstacles = self.obstacles + fresh.obstacles
         return (
-            replace(Scene.classify(self.outside + self.inside, rims), unresolved=self.unresolved),
-            replace(Scene.classify(fresh.outside + fresh.inside, rims), unresolved=fresh.unresolved),
+            replace(
+                Scene.classify(self.outside + self.inside, rims),
+                unresolved=self.unresolved,
+                obstacles=obstacles,
+            ),
+            replace(
+                Scene.classify(fresh.outside + fresh.inside, rims),
+                unresolved=fresh.unresolved,
+                obstacles=obstacles,
+            ),
         )
 
     def number(self, cube: Cube) -> int:
@@ -156,10 +176,11 @@ class Scene:
         if self.rim is not None and fresh.rim is not None:
             self.rim.check(fresh.rim)
 
-    def check(self, fresh: Scene) -> list[Cube]:
+    def check(self, fresh: Scene, *, until: Until = "place") -> list[Cube]:
         """返回按原顺序排列的复拍目标，禁止重新选块。"""
-        self.require_resolved()
-        fresh.require_resolved()
+        if until == "place":
+            self.require_resolved()
+            fresh.require_resolved()
         self.check_rim(fresh)
         match(self.inside, fresh.inside)
         return match(self.outside, fresh.outside)
@@ -314,10 +335,24 @@ def rim_series(camera, frames, height_mm, until):
     return samples
 
 
+def _footprints(camera: TopCalibration, boxes: set[tuple[int, int, int, int]]) -> tuple[np.ndarray, ...]:
+    from .rim_check import plane
+
+    obstacles = []
+    for x, y, w, h in sorted(boxes):
+        pixels = np.array([[x, y], [x + w, y], [x + w, y + h], [x, y + h]], dtype=float)
+        footprint = np.vstack([plane(camera, pixels, z) for z in (0, SIDE_MM)])
+        if not np.isfinite(footprint).all():
+            raise ValueError("未知障碍物无法投影，暂停规划")
+        obstacles.append(cv2.convexHull(footprint.astype(np.float32)))
+    return tuple(obstacles)
+
+
 def grasp_candidates(camera, frames, groups, rims):
     """只报告六帧独立可见的框外单块，不用框内计数，也不代表张爪或轨迹可行。"""
     from ..hover_vision import fit_contour
     from .box_review import _separate
+    from .cluster_fit import outside_obstacles
 
     if len(frames) != FRAMES:
         raise ValueError(f"选块需要 {FRAMES} 帧主摄原图")
@@ -326,6 +361,7 @@ def grasp_candidates(camera, frames, groups, rims):
     for rim in rims[1:]:
         rims[0].check(rim)
     tracks = []
+    boxes = set()
     for frame, group in zip(frames, groups, strict=True):
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         # 只补充分离的完整轮廓。成团估数、紫圈和被盒沿裁掉的轮廓都不能用。
@@ -338,14 +374,18 @@ def grasp_candidates(camera, frames, groups, rims):
             cube = fit_contour(camera, c, gray, 60)
             if cube is not None and all(distance(cube, b) > SIDE_MM * 0.8 for b in hits):
                 hits.append(cube)
+        boxes.update(outside_obstacles(frame, hits, rims))
         tracks.append([c for c in hits if all(r.clearance(c.top_mm) < -SIDE_MM for r in rims)])
     stable = []
+    guard = Scene((), (), None, obstacles=_footprints(camera, boxes))
     for cube in tracks[0]:
         matches = [[other for other in row if distance(cube, other) <= 2] for row in tracks]
         if not all(len(row) == 1 for row in matches):
             continue
         hits = [row[0] for row in matches]
-        if all(distance(a, b) <= 2 for a in hits for b in hits):
+        if all(guard.obstacle_gap(c.top_mm) >= MIN_GAP for c in hits) and all(
+            distance(a, b) <= 2 for a in hits for b in hits
+        ):
             stable.append(np.median([c.pixel for c in hits], axis=0).tolist())
     return stable
 
@@ -378,19 +418,24 @@ def assemble(camera, frames, groups, rims, until, *, inside_only=False):
         for current in rims[1:]:
             rims[0].check(current)
     # 按当帧框沿补检，再做原有六帧一一匹配。任何一帧发现未解释占用都要保留。
+    from .cluster_fit import outside_obstacles, recover
+
     warnings = []
+    boxes = set()
     if rims and len(rims) == len(frames):
         for group, frame, rim in zip(groups, frames, rims, strict=True):
             rejected = []
             if until == "place":
-                from .cluster_fit import recover
-
                 more, rejected = recover(camera, frame, rim, group, inside_only=inside_only)
                 group.extend(more)
             extra, unknown = interior.inspect(camera, frame, rim, group)
-            unknown += tuple(interior.Unresolved(box) for box in rejected)
+            boxes.update(rejected)
             group.extend(extra)
             warnings.append(unknown)
+    if not inside_only and (until != "place" or not rims):
+        for frame, group in zip(frames, groups, strict=True):
+            boxes.update(outside_obstacles(frame, group, rims))
+    obstacles = _footprints(camera, boxes)
     unresolved = interior.summarize(warnings)
     first = sorted(groups[0], key=lambda c: tuple(c.pixel))
     samples = [match(first, group) for group in groups]
@@ -406,7 +451,7 @@ def assemble(camera, frames, groups, rims, until, *, inside_only=False):
             )
         )
     scene = Scene.classify(cubes, rims[:1] if until == "place" else rims)
-    return replace(scene, unresolved=unresolved)
+    return replace(scene, unresolved=unresolved, obstacles=obstacles)
 
 
 def annotate(

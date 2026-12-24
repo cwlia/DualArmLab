@@ -72,10 +72,11 @@ def _pair(camera: TopCalibration, rim: Rim, contour: np.ndarray) -> tuple[tuple[
     return tuple((round(float(c.pixel[0])), round(float(c.pixel[1]))) for c in halves)
 
 
-def weak_occupancy(gray: np.ndarray, mask: np.ndarray, threshold: float) -> list[tuple[int, int, int, int]]:
-    """保存严格阈值完全漏掉的区域，只作警告。"""
+def weak_occupancy(
+    gray: np.ndarray, mask: np.ndarray, threshold: float, explained: np.ndarray
+) -> list[tuple[int, int, int, int]]:
+    """只认可已由单块或组合模型解释的轮廓，不能按深色像素总数消警。"""
     unknown = []
-    dark = mask & (gray < threshold)
     # 全图候选可能因粘连或形状不符被拒；较浅的黑块又可能高于盒内的严格阈值。
     # 只标记未解释的深色占用，不以宽松阈值增加可抓取目标。
     loose = np.clip(0.72 * np.median(gray[::4, ::4]), 55, 115)
@@ -88,8 +89,13 @@ def weak_occupancy(gray: np.ndarray, mask: np.ndarray, threshold: float) -> list
             # 盒壁或底部阴影包住已解释目标，不能将整片阴影当作新增方块。
             region = np.zeros((h, w), np.uint8)
             cv2.drawContours(region, [contour], 0, 1, -1, offset=(-x, -y))
-            if np.count_nonzero(region & dark[y : y + h, x : x + w]) >= 120:
-                continue
+            verified = region & explained[y : y + h, x : x + w]
+            if verified.any():
+                # 允许围绕已确认物体的薄阴影，仍检查周围是否有足够容纳另一块的未解释区域。
+                residual = region & (verified == 0) & possible[y : y + h, x : x + w]
+                distance = cv2.distanceTransform(np.pad(residual, 1), cv2.DIST_C, 3)
+                if distance.max() < 8:
+                    continue
             unknown.append((x, y, w, h))
     return unknown
 
@@ -107,6 +113,7 @@ def inspect(
     contours, _ = cv2.findContours(dark, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     quad = rim.pixels.astype(np.float32)
     extra, unknown = [], []
+    explained = np.zeros_like(mask)
     for contour in contours:
         area = cv2.contourArea(contour)
         # 直接度量到亚像素边线的垂距。方形腐蚀核会在斜边上把 2 px 变成近 2.83 px。
@@ -118,6 +125,7 @@ def inspect(
         box = cv2.boundingRect(contour)
         matches = [c for c in known if cv2.pointPolygonTest(contour, tuple(map(float, c.pixel)), True) >= -2]
         if len(matches) == 1 and not touches and area <= 1350 and max(cv2.minAreaRect(contour)[1]) <= 48:
+            cv2.drawContours(explained, [contour], 0, 1, -1)
             continue
         if len(matches) in (2, 3) and not touches:
             # 已联合拟合的多块仍需解释整片暗区。
@@ -130,6 +138,7 @@ def inspect(
             if br._model_match(
                 camera, np.array([c.top_mm[:2] for c in matches]), origin, mask_fit, min_iou=0.85
             ):
+                cv2.drawContours(explained, [contour], 0, 1, -1)
                 continue
         if not touches and not matches:
             cube = fit_contour(camera, contour, gray, threshold)
@@ -140,11 +149,14 @@ def inspect(
                     np.linalg.norm(cube.top_mm[:2] - c.top_mm[:2]) >= SIDE_MM * 0.8 for c in known + extra
                 )
             ):
+                cv2.drawContours(explained, [contour], 0, 1, -1)
                 extra.append(cube)
                 continue
         pair = () if touches or matches else _pair(camera, rim, contour)
         unknown.append(Unresolved(box, pair))
-    unknown.extend(Unresolved(box) for box in weak_occupancy(gray, mask, threshold))
+    for box in weak_occupancy(gray, mask, threshold, explained):
+        if not any(item.box_px == box for item in unknown):
+            unknown.append(Unresolved(box))
     return extra, tuple(unknown)
 
 

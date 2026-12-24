@@ -11,7 +11,7 @@ import numpy as np
 from ..hover_trial import TABLE_Z, TRIAL_GAP_MM
 from ..hover_vision import SIDE_MM, Cube
 from ..interface import FPS
-from .scene import Scene, distance
+from .scene import MIN_GAP, Scene, distance
 
 if TYPE_CHECKING:
     from ..hover_plan import Arm
@@ -23,7 +23,6 @@ PICK_Z = TABLE_Z + 12
 TRANSFER_Z = TABLE_Z + 94
 OPEN = 20.0
 GRIP = 10.0
-MIN_GAP = 48.0
 
 
 @dataclass(frozen=True)
@@ -71,7 +70,7 @@ def rank(scene: Scene, start_xy: np.ndarray) -> list[tuple[Cube, float, float]]:
     for c in scene.outside:
         xy = c.top_mm[:2]
         space = min((distance(c, b) for b in scene.outside if b is not c), default=math.inf)
-        space = min(space, -scene.rim_clearance(xy))
+        space = min(space, -scene.rim_clearance(xy), scene.obstacle_gap(xy))
         radial = np.linalg.norm(xy - [38.8353, 0])
         cost = np.linalg.norm(xy - start_xy)
         if scene.rim is not None:
@@ -141,6 +140,10 @@ class Planner:
                 near = np.linalg.norm(xy - other.top_mm[:2], axis=2).min(axis=1) < 29
                 if np.any(low[near] < SIDE_MM + 10):
                     raise ValueError(f"{path.phase} 可能碰到其它方块")
+            if scene.obstacles and any(
+                scene.obstacle_gap(p) < 29 for pair in xy[low < SIDE_MM + 10] for p in pair
+            ):
+                raise ValueError(f"{path.phase} 指尖接近未确认的框外障碍物")
             for rim in scene.rims:
                 near = np.flatnonzero(low < rim.height_mm + 9)
                 if any(rim.clearance(p) > -16 for pair in tips[near] for p in pair):
@@ -171,13 +174,16 @@ class Planner:
             scene.check(fresh)
             return scene
         scene, fresh = scene.share_obstacle(fresh)
-        aligned = scene.check(fresh)
-        if scene.rim is not None:
-            if -scene.rim_clearance(route.target.top_mm) < MIN_GAP:
-                raise ValueError("复拍发现目标在框内或距框边过近，张爪空间不足")
-            target = aligned[scene.number(route.target) - 1]
-            if -scene.rim_clearance(target.top_mm) < MIN_GAP:
-                raise ValueError("复拍目标距框边过近，张爪空间不足")
+        aligned = scene.check(fresh, until=until)
+        # 新出现的框沿可能已把原目标划进框内。先检查，再按原目标索引关联。
+        if -scene.rim_clearance(route.target.top_mm) < MIN_GAP:
+            raise ValueError("复拍发现目标在框内或距框边过近，张爪空间不足")
+        target = aligned[scene.number(route.target) - 1]
+        if -scene.rim_clearance(target.top_mm) < MIN_GAP:
+            raise ValueError("复拍目标距框边过近，张爪空间不足")
+        if min(scene.obstacle_gap(route.target.top_mm), fresh.obstacle_gap(target.top_mm)) < MIN_GAP:
+            raise ValueError("复拍发现未确认的框外障碍物，张爪空间不足")
+        if scene.rim is not None or scene.obstacles:
             self.check(route.paths, scene, route.target)
         return scene
 
