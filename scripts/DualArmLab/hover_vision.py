@@ -28,7 +28,9 @@ class Cube:
     fit_px: float
 
 
-def _fit(camera: TopCalibration, contour: np.ndarray, bottom_mm: float = 0.0) -> Cube | None:
+def _fit(
+    camera: TopCalibration, contour: np.ndarray, bottom_mm: float = 0.0, *, max_fit_px: float = 1.25
+) -> Cube | None:
     """在桌面平面内求中心和偏航。以轮廓最外侧像素的外边界近似实际边界。"""
     k = camera.intrinsics
     inverse = np.linalg.inv(camera.t_base_camera)
@@ -66,7 +68,7 @@ def _fit(camera: TopCalibration, contour: np.ndarray, bottom_mm: float = 0.0) ->
     pixels = project(outline)
     error = float(np.sqrt(np.mean((np.max(pixels @ _NORMALS, axis=0) - silhouette) ** 2)))
     area = cv2.contourArea(cv2.convexHull(pixels.astype(np.float32)))
-    if not (error < 1.25 and area > 0 and 0.75 < cv2.contourArea(contour) / area < 1.08):
+    if not (error < max_fit_px and area > 0 and 0.75 < cv2.contourArea(contour) / area < 1.08):
         return None
     top = np.array([*xy, table_z + SIDE_MM])
     return Cube(top, project(top)[0], error)
@@ -91,28 +93,41 @@ def candidates(camera: TopCalibration, image: np.ndarray, *, bottom_mm: float = 
     )
     hits = []
     for p in contours:
-        if not 270 <= cv2.contourArea(p) / scale**2 <= 1350 or (p < 3).any() or (p >= [637, 477]).any():
-            continue
-        size = cv2.minAreaRect(p)[1]
-        if min(size) < 12 * scale or max(size) > 48 * scale:
-            continue
-        # 指尖挡在方块中间时，凸包可能仍与完整方块吻合。
-        if cv2.contourArea(p) < 0.92 * cv2.contourArea(cv2.convexHull(p)):
-            continue
-        # 外轮廓本身无法区分实心方块、方环和带白色图案的定位码。
-        x, y, w, h = cv2.boundingRect(p)
-        mask = np.zeros((h, w), dtype=np.uint8)
-        cv2.drawContours(mask, [p], 0, 1, cv2.FILLED, offset=(-x, -y))
-        if np.mean(gray[y : y + h, x : x + w][mask != 0] < threshold) < 0.94:
-            continue
-        try:
-            cube = _fit(camera, p, bottom_mm)
-        except ValueError:
-            # 例如其他暗色物体的投影落在相机标定工作区之外。
-            continue
+        cube = fit_contour(camera, p, gray, threshold, bottom_mm=bottom_mm, scale=scale)
         if cube is not None:
             hits.append(cube)
     return hits
+
+
+def fit_contour(
+    camera: TopCalibration,
+    p: np.ndarray,
+    gray: np.ndarray,
+    threshold: float,
+    *,
+    bottom_mm: float = 0.0,
+    scale: float = 1.0,
+) -> Cube | None:
+    """全图和框内局部分割共用同一套单块几何、实心度和投影误差检查。"""
+    if not 270 <= cv2.contourArea(p) / scale**2 <= 1350 or (p < 3).any() or (p >= [637, 477]).any():
+        return None
+    size = cv2.minAreaRect(p)[1]
+    if min(size) < 12 * scale or max(size) > 48 * scale:
+        return None
+    # 指尖挡在方块中间时，凸包可能仍与完整方块吻合。
+    if cv2.contourArea(p) < 0.92 * cv2.contourArea(cv2.convexHull(p)):
+        return None
+    # 外轮廓本身无法区分实心方块、方环和带白色图案的定位码。
+    x, y, w, h = cv2.boundingRect(p)
+    mask = np.zeros((h, w), dtype=np.uint8)
+    cv2.drawContours(mask, [p], 0, 1, cv2.FILLED, offset=(-x, -y))
+    if np.mean(gray[y : y + h, x : x + w][mask != 0] < threshold) < 0.94:
+        return None
+    try:
+        return _fit(camera, p, bottom_mm)
+    except ValueError:
+        # 例如其他暗色物体的投影落在相机标定工作区之外。
+        return None
 
 
 def detect(camera: TopCalibration, image: np.ndarray) -> Cube:

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 import cv2
@@ -12,12 +12,16 @@ import numpy as np
 from ..calibration import live_xyz, positions
 from ..calibration.preview_text import _cjk_font, _lines
 from ..hover_vision import FRAMES, SIDE_MM, Cube, candidates
+from . import interior
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from ..vision_calibration import TopCalibration
     from .plan import Until
+
+
+MIN_GAP = 48.0  # 张爪所需的平面净空，单位 mm。
 
 
 def distance(a: Cube, b: Cube) -> float:
@@ -97,6 +101,28 @@ class Scene:
     inside: tuple[Cube, ...]
     rim: Rim | None
     extra_rims: tuple[Rim, ...] = ()
+    unresolved: tuple[interior.Unresolved, ...] = ()
+    # 在台面及方块顶面反投影像素包围框，取两者凸包作为保守占用范围。
+    obstacles: tuple[np.ndarray, ...] = ()
+
+    def obstacle_gap(self, xy: np.ndarray) -> float:
+        point = tuple(map(float, xy[:2]))
+        return min((-cv2.pointPolygonTest(poly, point, True) for poly in self.obstacles), default=math.inf)
+
+    @property
+    def inside_label(self) -> str:
+        if not self.unresolved:
+            return f"框内 {len(self.inside)} 块"
+        if all(region.pair_px for region in self.unresolved):
+            estimate = len(self.inside) + 2 * len(self.unresolved)
+            return f"框内约 {estimate} 块（确认 {len(self.inside)}，有粘连）"
+        return f"框内确认 {len(self.inside)} 块，另有不明占用"
+
+    def require_resolved(self) -> None:
+        if self.obstacles:
+            raise ValueError("框外有未确认的方块轮廓，暂停投放与计数，请检查贴靠或遮挡")
+        if self.unresolved:
+            raise ValueError(f"{self.inside_label}，暂停投放与计数，请分开贴靠方块或移除遮挡")
 
     @property
     def rims(self) -> tuple[Rim, ...]:
@@ -123,9 +149,18 @@ class Scene:
     def share_obstacle(self, fresh: Scene) -> tuple[Scene, Scene]:
         """悬停和抓取只需避开白框。用两次所见的全部轮廓重新划分框内外，保留原方块对象。"""
         rims = self.rims + fresh.rims
+        obstacles = self.obstacles + fresh.obstacles
         return (
-            Scene.classify(self.outside + self.inside, rims),
-            Scene.classify(fresh.outside + fresh.inside, rims),
+            replace(
+                Scene.classify(self.outside + self.inside, rims),
+                unresolved=self.unresolved,
+                obstacles=obstacles,
+            ),
+            replace(
+                Scene.classify(fresh.outside + fresh.inside, rims),
+                unresolved=fresh.unresolved,
+                obstacles=obstacles,
+            ),
         )
 
     def number(self, cube: Cube) -> int:
@@ -141,14 +176,19 @@ class Scene:
         if self.rim is not None and fresh.rim is not None:
             self.rim.check(fresh.rim)
 
-    def check(self, fresh: Scene) -> list[Cube]:
+    def check(self, fresh: Scene, *, until: Until = "place") -> list[Cube]:
         """返回按原顺序排列的复拍目标，禁止重新选块。"""
+        if until == "place":
+            self.require_resolved()
+            fresh.require_resolved()
         self.check_rim(fresh)
         match(self.inside, fresh.inside)
         return match(self.outside, fresh.outside)
 
     def after_place(self, fresh: Scene, target: Cube) -> Cube:
         """只有旧块仍在、锁定目标消失且框内多出一块，才记为完成。"""
+        self.require_resolved()
+        fresh.require_resolved()
         if self.rim is None or fresh.rim is None:
             raise ValueError("撤离后没有看到完整白框，放置待核对")
         self.rim.check(fresh.rim)
@@ -163,9 +203,17 @@ class Scene:
 def detect_rim(
     camera: TopCalibration, image: np.ndarray, height_mm: float, guide: np.ndarray | None = None
 ) -> Rim | None:
-    """仅复用直线检测，不加载诊断外参。四条边必须在本帧重新拟合。"""
+    """在当前帧重新拟合四条边。引导框只提供初值，不沿用旧坐标。"""
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
     detector = cv2.createLineSegmentDetector(cv2.LSD_REFINE_STD)
+    if guide is not None:
+        # 抬起后的框沿复核也要使用与选块相同的高度和侧壁方向。引导点只限定搜索范围。
+        from .rim_check import plane
+
+        seed = Rim(guide, plane(camera, guide, height_mm), height_mm)
+        checked = _top_rim(camera, image, height_mm, seed)
+        if checked is not None:
+            return checked
     for view in (gray, cv2.createCLAHE(clipLimit=2).apply(gray)):
         proposal = guide if guide is not None else live_xyz.locate_rim(view, detector)
         if proposal is None:
@@ -187,8 +235,30 @@ def detect_rim(
             or np.max(abs((unit * np.roll(unit, 1, axis=0)).sum(axis=1))) > 0.15
         ):
             continue
-        return Rim(points, xy, height_mm)
+        from .box_review import _gripper_plate
+
+        if not _gripper_plate(gray, points):
+            return Rim(points, xy, height_mm)
     return None
+
+
+def _top_rim(camera, frame, height, guide):
+    """两组对边在实际高度平面重新拟合，独立检查四边、侧壁方向和上沿尺寸。"""
+    from . import box_review as br
+    from .rim_check import RIM_PRIOR_MM
+
+    if np.array_equal(frame[:, :, 0], frame[:, :, 2]):
+        return None  # 无色差信息时只能使用原有直线复核。
+    result = br.refine(camera, frame, height, guide)
+    if result is None:
+        return None
+    rim, _, score = result
+    sides = sorted(np.linalg.norm(np.roll(rim.xy, 1, axis=0) - rim.xy, axis=1)[:2])
+    if score < 40 or np.max(np.abs(np.array(sides) - RIM_PRIOR_MM)) > 5:
+        return None
+    if br._wall_score(camera, frame, rim) < 8:
+        return None
+    return rim
 
 
 def observe(
@@ -203,7 +273,170 @@ def observe(
     """六帧都要确认方块。仅投放要求连续确认框口，单张历史照片只供复盘。"""
     if len(frames) != (1 if snapshot else FRAMES):
         raise ValueError(f"选块需要 {FRAMES} 帧主摄原图")
-    groups = [candidates(camera, frame) for frame in frames]
+    groups, samples = scan_frames(camera, frames, height_mm, until)
+    if rim_samples is not None:
+        rim_samples.extend(r.xy.tolist() if r is not None else None for r in samples)
+    return assemble(camera, frames, groups, [r for r in samples if r is not None], until)
+
+
+def scan_frames(camera, frames, height_mm, until):
+    """各阶段共享原始候选和逐帧框位，不共享方块分类结论。"""
+    return [candidates(camera, frame) for frame in frames], rim_series(camera, frames, height_mm, until)
+
+
+def rim_series(camera, frames, height_mm, until):
+    """只选择完整的一次拟合序列，不从多组里拼接命中帧。"""
+    from . import box_review
+
+    samples = []
+    rims: list[Rim] = []
+    # 一旦采用彩色侧壁证据，后续帧不能再切回可能位于盒底的线段。
+    alternative = None
+    tried_median = False
+    use_top = False
+    seed = None
+    for i, frame in enumerate(frames):
+        current = None
+        if until == "place" and (i == 0 or use_top):
+            current = _top_rim(camera, frame, height_mm, seed)
+            if i == 0:
+                seed = current
+                # 首帧全局搜索可能锁在盒底。用后续帧提供上沿初值，再独立复核首帧。
+                if seed is None and not np.array_equal(frame[:, :, 0], frame[:, :, 2]):
+                    for other in frames[1:]:
+                        if np.array_equal(frame, other):
+                            continue
+                        seed = _top_rim(camera, other, height_mm, None)
+                        if seed is not None:
+                            current = _top_rim(camera, frame, height_mm, seed)
+                            break
+                use_top = seed is not None
+            elif current is None and use_top:
+                # 仅替换搜索起点。每一帧仍需独立找到上沿，不能把中值图当本帧结果。
+                if not tried_median:
+                    tried_median = True
+                    if not all(np.array_equal(frames[0], f) for f in frames[1:]):
+                        median = np.median(frames, axis=0).astype(np.uint8)
+                        alternative = _top_rim(camera, median, height_mm, None)
+                if alternative is not None:
+                    current = _top_rim(camera, frame, height_mm, alternative)
+        if not use_top:
+            current = detect_rim(camera, frame, height_mm, rims[0].pixels if rims else None)
+        if current is None and rims and not use_top:
+            # 原引导线可能偏在边沿一侧，用同一张图全局重找，不能用上一帧冒充命中。
+            current = detect_rim(camera, frame, height_mm)
+        samples.append(current)
+        if current is not None:
+            rims.append(current)
+    if until == "place" and len(rims) < len(frames):
+        refined = box_review.refit_series(camera, frames, height_mm)
+        if sum(r is not None for r in refined) > len(rims):
+            return refined
+    return samples
+
+
+def _footprints(camera: TopCalibration, boxes: set[tuple[int, int, int, int]]) -> tuple[np.ndarray, ...]:
+    from .rim_check import plane
+
+    obstacles = []
+    for x, y, w, h in sorted(boxes):
+        pixels = np.array([[x, y], [x + w, y], [x + w, y + h], [x, y + h]], dtype=float)
+        footprint = np.vstack([plane(camera, pixels, z) for z in (0, SIDE_MM)])
+        if not np.isfinite(footprint).all():
+            raise ValueError("未知障碍物无法投影，暂停规划")
+        obstacles.append(cv2.convexHull(footprint.astype(np.float32)))
+    return tuple(obstacles)
+
+
+def grasp_candidates(camera, frames, groups, rims):
+    """只报告六帧独立可见的框外单块，不用框内计数，也不代表张爪或轨迹可行。"""
+    from ..hover_vision import fit_contour
+    from .box_review import _separate
+    from .cluster_fit import outside_obstacles
+
+    if len(frames) != FRAMES:
+        raise ValueError(f"选块需要 {FRAMES} 帧主摄原图")
+    if len(rims) < 2:
+        raise ValueError("缺少可复核框沿，无法确认框外目标")
+    for rim in rims[1:]:
+        rims[0].check(rim)
+    tracks = []
+    boxes = set()
+    for frame, group in zip(frames, groups, strict=True):
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        # 只补充分离的完整轮廓。成团估数、紫圈和被盒沿裁掉的轮廓都不能用。
+        hits = list(group)
+        for c in cv2.findContours((gray < 60).astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[
+            0
+        ]:
+            if not 270 <= cv2.contourArea(c) <= 1350 or not all(_separate(c, r) for r in rims):
+                continue
+            cube = fit_contour(camera, c, gray, 60)
+            if cube is not None and all(distance(cube, b) > SIDE_MM * 0.8 for b in hits):
+                hits.append(cube)
+        boxes.update(outside_obstacles(frame, hits, rims))
+        tracks.append([c for c in hits if all(r.clearance(c.top_mm) < -SIDE_MM for r in rims)])
+    stable = []
+    guard = Scene((), (), None, obstacles=_footprints(camera, boxes))
+    for cube in tracks[0]:
+        matches = [[other for other in row if distance(cube, other) <= 2] for row in tracks]
+        if not all(len(row) == 1 for row in matches):
+            continue
+        hits = [row[0] for row in matches]
+        if all(guard.obstacle_gap(c.top_mm) >= MIN_GAP for c in hits) and all(
+            distance(a, b) <= 2 for a in hits for b in hits
+        ):
+            stable.append(np.median([c.pixel for c in hits], axis=0).tolist())
+    return stable
+
+
+def placement_scene(camera, frames, groups, rims):
+    """只检查框口和内部占用。即使桌面上已经没有目标也能复核投放区。"""
+    if len(frames) != FRAMES or len(rims) != FRAMES:
+        raise ValueError("投放需要连续六帧完整白框")
+    inside = []
+    for group in groups:
+        row = []
+        for cube in group:
+            gaps = [r.clearance(cube.top_mm) for r in rims]
+            if min(gaps) >= SIDE_MM / 2:
+                row.append(cube)
+            elif max(gaps) >= -SIDE_MM:
+                raise ValueError("方块与框边过近，无法确认占用")
+        inside.append(row)
+    observed = assemble(camera, frames, inside, rims, "place", inside_only=True)
+    observed.require_resolved()
+    return observed
+
+
+def assemble(camera, frames, groups, rims, until, *, inside_only=False):
+    """在副本中补检与匹配，避免一个检查的结果污染另一个。"""
+    groups = [list(group) for group in groups]
+    if until == "place" and rims:
+        if len(rims) < len(frames):
+            raise ValueError(f"投放需要连续识别白框，本次仅 {len(rims)}/{len(frames)} 帧，请露出框口四边")
+        for current in rims[1:]:
+            rims[0].check(current)
+    # 按当帧框沿补检，再做原有六帧一一匹配。任何一帧发现未解释占用都要保留。
+    from .cluster_fit import outside_obstacles, recover
+
+    warnings = []
+    boxes = set()
+    if rims and len(rims) == len(frames):
+        for group, frame, rim in zip(groups, frames, rims, strict=True):
+            rejected = []
+            if until == "place":
+                more, rejected = recover(camera, frame, rim, group, inside_only=inside_only)
+                group.extend(more)
+            extra, unknown = interior.inspect(camera, frame, rim, group)
+            boxes.update(rejected)
+            group.extend(extra)
+            warnings.append(unknown)
+    if not inside_only and (until != "place" or not rims):
+        for frame, group in zip(frames, groups, strict=True):
+            boxes.update(outside_obstacles(frame, group, rims))
+    obstacles = _footprints(camera, boxes)
+    unresolved = interior.summarize(warnings)
     first = sorted(groups[0], key=lambda c: tuple(c.pixel))
     samples = [match(first, group) for group in groups]
     cubes = []
@@ -217,34 +450,19 @@ def observe(
                 max(c.fit_px for c in hits),
             )
         )
-    rims: list[Rim] = []
-    for frame in frames:
-        current = detect_rim(camera, frame, height_mm, rims[0].pixels if rims else None)
-        if current is None and rims:
-            # 原引导线可能偏在边沿一侧，用同一张图全局重找，不能用上一帧冒充命中。
-            current = detect_rim(camera, frame, height_mm)
-        if rim_samples is not None:
-            rim_samples.append(current.xy.tolist() if current is not None else None)
-        if current is not None:
-            rims.append(current)
-    if until == "place" and rims:
-        if len(rims) < len(frames):
-            raise ValueError(f"投放需要连续识别白框，本次仅 {len(rims)}/{len(frames)} 帧，请露出框口四边")
-        for current in rims[1:]:
-            rims[0].check(current)
-        return Scene.classify(cubes, rims[:1])
-    return Scene.classify(cubes, rims)
+    scene = Scene.classify(cubes, rims[:1] if until == "place" else rims)
+    return replace(scene, unresolved=unresolved, obstacles=obstacles)
 
 
 def annotate(
     image: np.ndarray,
     scene: Scene,
-    scores: list[dict],
+    scores: list[dict] | None = None,
     *,
     target: Cube | None = None,
     slot: np.ndarray | None = None,
 ) -> np.ndarray:
-    """保留原图的像素位置，另在右侧列出候选、优先级和未选原因。"""
+    """不传评分时只标注原图，抓放规划传入评分时另绘制选块面板。"""
     view = image.copy()
     labels = {"selected": "本轮目标", "alternative": "备选", "rejected": "跳过", "not_evaluated": "未规划"}
     colors = {
@@ -253,7 +471,11 @@ def annotate(
         "rejected": (255, 121, 110),
         "not_evaluated": (186, 197, 210),
     }
-    status = {row["id"]: row["status"] for row in scores}
+    status = (
+        {row["id"]: row["status"] for row in scores}
+        if scores is not None
+        else dict.fromkeys(range(1, len(scene.outside) + 1), "not_evaluated")
+    )
     if scene.rim:
         cv2.polylines(view, [np.int32(scene.rim.pixels)], True, (255, 160, 0), 2)
     for i, c in enumerate((*scene.outside, *scene.inside), 1):
@@ -262,16 +484,32 @@ def annotate(
         x, y = np.rint(c.pixel).astype(int)
         cv2.circle(view, (x, y), 20, (34, 29, 21), 4, cv2.LINE_AA)
         cv2.circle(view, (x, y), 20, color, 2, cv2.LINE_AA)
+        if inside and scene.unresolved:
+            # 框内粘连时，IN 标签容易覆盖其它块的中心和分割标记。
+            cv2.drawMarker(view, (x, y), (255, 224, 104), cv2.MARKER_CROSS, 12, 2)
+            continue
         text = "IN" if inside else f"{i}{' S' if c is target else ''}"
         width = cv2.getTextSize(text, 0, 0.52, 1)[0][0]
         left = np.clip(x - width // 2, 5, view.shape[1] - width - 5)
         base = y - 24 if y >= 43 else y + 36
         cv2.rectangle(view, (left - 4, base - 14), (left + width + 4, base + 4), (34, 29, 21), -1)
         cv2.putText(view, text, (left, base), 0, 0.52, color, 1, cv2.LINE_AA)
+    for region in scene.unresolved:
+        x, y, w, h = region.box_px
+        amber = (42, 182, 255)
+        cv2.rectangle(view, (x - 2, y - 2), (x + w + 1, y + h + 1), amber, 2)
+        for point in region.pair_px:
+            cv2.drawMarker(view, point, amber, cv2.MARKER_CROSS, 12, 2)
+        label = "2?" if region.pair_px else "?"
+        base = y - 7 if y > 24 else y + h + 18
+        cv2.rectangle(view, (x - 2, base - 15), (x + 24, base + 3), (34, 29, 21), -1)
+        cv2.putText(view, label, (x, base), 0, 0.55, amber, 1, cv2.LINE_AA)
     if slot is not None:
         x, y = np.rint(slot).astype(int)
         cv2.drawMarker(view, (x, y), (255, 120, 20), cv2.MARKER_CROSS, 20, 2)
         cv2.putText(view, "B", (x + 8, y - 8), 0, 0.6, (255, 90, 20), 2)
+    if scores is None:
+        return view
     face = _cjk_font(15, False)
     title = _cjk_font(19, True)
     if face is None or title is None:
@@ -279,7 +517,9 @@ def annotate(
     from PIL import Image, ImageDraw
 
     lines = [_lines(r.get("reason", ""), face, 309) if r.get("reason") else [] for r in scores]
-    height = max(view.shape[0], 107 + sum(73 + 21 * len(message) for message in lines))
+    height = max(
+        view.shape[0], 107 + 33 * bool(scene.unresolved) + sum(73 + 21 * len(message) for message in lines)
+    )
     width = view.shape[1]
     panel = Image.new("RGB", (width + 350, height), (18, 26, 38))
     panel.paste(Image.fromarray(cv2.cvtColor(view, cv2.COLOR_BGR2RGB)))
@@ -288,12 +528,15 @@ def annotate(
     draw.text((x, 12), "主摄选块" if target else "当前没有可行路线", font=title, fill="white")
     draw.text(
         (x, 44),
-        f"框外 {len(scene.outside)} 块    框内 {len(scene.inside)} 块"
+        f"框外 {len(scene.outside)} 块    {scene.inside_label}"
         + ("    B 为投放点" if slot is not None else ""),
         font=face,
         fill="#C0CEDF",
     )
     y = 81
+    if scene.unresolved:
+        draw.text((x, y), "橙框内数量待核对，暂停投放", font=face, fill="#FFBC52")
+        y += 33
     for row, reason in zip(scores, lines, strict=True):
         draw.line((x, y - 7, x + 309, y - 7), fill="#344558")
         draw.text((x, y), f"#{row['id']}   {labels[row['status']]}", font=title, fill=colors[row["status"]])

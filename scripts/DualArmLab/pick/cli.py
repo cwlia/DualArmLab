@@ -36,6 +36,45 @@ def _json(path: Path, record: dict) -> None:
     )
 
 
+def _selection(
+    camera: TopCalibration,
+    frames: list[np.ndarray],
+    height: float,
+    options: Options,
+    folder: Path,
+    *,
+    snapshot: bool = False,
+) -> Scene:
+    """正式识别失败时，给选块页留下一张诊断图。估计值不进入规划。"""
+    try:
+        scene = observe(camera, frames, height, snapshot=snapshot, until=options.until)
+        if options.until == "place":
+            if scene.rim is None:
+                raise ValueError("未定位到白框，请露出框口四边")
+            scene.require_resolved()
+        return scene
+    except ValueError as error:
+        if options.until != "place":
+            raise
+        try:
+            from ..box_check import panel, review
+
+            view, info = review(camera, frames, height, coordinate_frame="base")
+            info["selection_error"] = str(error)
+            info["allowed_for_motion"] = False
+            reason = (
+                "框内存在未确认的占用，请分开贴靠方块并移除遮挡。" if "不明占用" in str(error) else str(error)
+            )
+            marked = panel(view, info, reason, mode="diagnostic")
+            if not cv2.imwrite(str(folder / "selection.png"), marked):
+                raise OSError("保存复核图失败")
+            _json(folder / "selection_review.json", info)
+            print("选块未通过，仅供复核", folder / "selection.png")
+        except (ImportError, OSError, ValueError, cv2.error) as diagnostic:
+            print("未生成复核图", diagnostic)
+        raise
+
+
 def _preview(
     planner: Planner,
     camera: TopCalibration,
@@ -52,7 +91,7 @@ def _preview(
     if scene.rim is None and options.until != "place":
         print(f"主摄识别 {len(scene.outside)} 块。本轮不投放，无需白框，请确认目标在空桌面上。")
     else:
-        print(f"主摄识别框外 {len(scene.outside)} 块，框内 {len(scene.inside)} 块。")
+        print(f"主摄识别框外 {len(scene.outside)} 块，{scene.inside_label}。")
     print(f"本轮规划上限 {planner.arm.speed_deg_s:g}°/秒、{planner.arm.speed_mm_s:g} mm/秒。")
     scores = []
     for cube, score, gap in rank(scene, start[:2]):
@@ -76,6 +115,8 @@ def _preview(
         "wrist_turn_pending": wrist_turn_pending,
         "allowed_for_motion": False,
         "candidates": scores,
+        "inside_confirmed": len(scene.inside),
+        "inside_unresolved": [asdict(region) for region in scene.unresolved],
         "camera": camera.intrinsics.calibration_id,
         "options": asdict(options),
         "speed_deg_s": planner.arm.speed_deg_s,
@@ -194,7 +235,7 @@ def _scan(
         print("单帧离线复盘，不打开相机或串口。")
     else:
         frames = hover.capture(profile)
-    scene = observe(trial.setup.camera, frames, rim_height, snapshot=bool(args.image), until=options.until)
+    scene = _selection(trial.setup.camera, frames, rim_height, options, folder, snapshot=bool(args.image))
     planner = Planner(trial.setup.arm, trial.ready, args.opening)
     _preview(planner, trial.setup.camera, trial.ready, scene, frames[-1], options, folder)
     print("仅从示教起点试算，未读取当前从臂。")
@@ -286,7 +327,7 @@ def _hardware(
         if contact_z is not None:
             print("最低指尖接近桌面。执行口令同时确认当前空爪轻触裸桌面。")
         frames = live.fresh_frames(cameras)
-        scene = observe(trial.setup.camera, frames, rim_height, until=options.until)
+        scene = _selection(trial.setup.camera, frames, rim_height, options, folder)
         planner = Planner(robot, trial.ready, args.opening)
         route = _preview(
             planner,
