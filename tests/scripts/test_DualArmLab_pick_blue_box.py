@@ -88,7 +88,7 @@ def test_recheck_rejects_moved_or_replaced_blue_box():
     guide = validation_rim.detect(cam, first, 42)
     with pytest.raises(ValueError, match="投放框定位不一致"):
         guide.check(validation_rim.detect(cam, later, 42, guide))
-    with pytest.raises(ValueError, match="颜色不一致"):
+    with pytest.raises(ValueError, match="颜色识别不一致"):
         guide.check(replace(guide, blue=False))
     assert validation_rim.detect(cam, first, 42, replace(guide, blue=False)) is None
     assert validation_rim.detect(cam, render(cam, [], np.array([245, -44])), 42, guide) is None

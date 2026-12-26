@@ -369,11 +369,18 @@ def _hardware(
         raise ValueError("主摄设备或格式与标定轮次不匹配")
     with ExitStack() as stack:
         driver = Scripted()
+        aligned = None
         if args.mode == "run" and args.policy:
-            engine = _engine(args, stack)
             worker = stack.enter_context(ThreadPoolExecutor(max_workers=1, thread_name_prefix="act"))
-            worker.submit(rollout.smoke_test, engine, 3).result()
-            driver = ACT(engine, worker)
+            if (args.policy.expanduser() / "aligned.json").is_file():
+                from .aligned import load_aligned
+
+                aligned = load_aligned(args.policy.expanduser().resolve(), args.device, worker)
+                driver = aligned
+            else:
+                engine = _engine(args, stack)
+                worker.submit(rollout.smoke_test, engine, 3).result()
+                driver = ACT(engine, worker)
         cameras = stack.enter_context(record_video.open_cameras(specs))
         follower = stack.enter_context(devices.open_follower(cfg))
         fk = hover_trial.ServoFK(follower.bus)
@@ -403,6 +410,8 @@ def _hardware(
         state = np.array(rows[-1]["state"])
         raw = turns.planned(rows[-1]["follower_raw"])
         robot = trial.setup.arm
+        if aligned is not None:
+            aligned.bind(robot, rows[-1], trial.setup.camera.intrinsics.calibration_id, args.opening)
         height = float(robot.forward(state, require_down=False)[:, 2].min())
         contact_z = height if abs(height - hover_trial.TABLE_Z) <= 5 else None
         if contact_z is not None:
@@ -487,16 +496,27 @@ def run(args: Namespace) -> None:
         _evaluate(args, _output(args))
         return
     if args.validation:
+        if getattr(args, "refine_s", False):
+            raise ValueError("--validation 不能与 --refine-s 同时使用")
         if args.until != "place" or (args.mode == "run" and (not args.scripted or args.policy)):
             raise ValueError("--validation 仅用于装盒验证，实机必须使用 --scripted，不能使用 ACT")
         print("标定验证，白盒或深蓝盒，单批角点上限 7 mm，按可见空位、框边、历史落点和搬运距离选点，允许局部重叠。")
         if args.mode != "demo" and not getattr(args, "image", None):
             print("初检持续等待同批 6/6 帧盒口稳定，Ctrl+C 取消。其它识别最多 3 轮，运动仍需 PLACE 确认。")
-    if args.speed is None:
-        args.speed = 1.0 if getattr(args, "policy", None) else 2.0
     options = Options(
-        args.until, getattr(args, "blocks", 1), getattr(args, "retries", 0), getattr(args, "seconds", 25)
+        args.until,
+        getattr(args, "blocks", 1),
+        getattr(args, "retries", 0),
+        getattr(args, "seconds", 25),
+        refine_s=getattr(args, "refine_s", False),
     )
+    if args.speed is None:
+        args.speed = 1.0 if options.refined_grasp or getattr(args, "policy", None) else 2.0
+    if options.refined_grasp and (args.speed != 1.0 or args.opening != 20.0):
+        raise ValueError("闭环抓取预检与执行均需 1 倍速和 20% 张爪")
+    if options.refined_grasp and args.mode != "preview":
+        if args.mode != "run" or not args.policy or not (args.policy.expanduser() / "aligned.json").is_file():
+            raise ValueError("闭环抓取需指定本地增量 ACT 策略，禁止使用脚本替身")
     if not 16 <= args.opening <= 26:
         raise ValueError("预张开度只能在 16 至 26%")
     if args.mode == "demo" and args.output is None:

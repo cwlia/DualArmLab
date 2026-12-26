@@ -39,6 +39,10 @@ def add_commands(parser: argparse.ArgumentParser) -> None:
     evaluate.add_argument("--policy", type=Path, required=True, help="本地 pretrained_model 目录")
     for policy in (run, evaluate):
         policy.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
+    for sub in (demo, preview, run):
+        sub.add_argument(
+            "--refine-s", action="store_true", help="单块 S 纠偏，默认关闭。仅悬停或增量 ACT 单次抓取、取放"
+        )
     for sub in (demo, scan, preview, run):
         sub.add_argument(
             "--validation",

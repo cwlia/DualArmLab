@@ -182,7 +182,15 @@ class ACT:
         self.last_pair = (self.started_ns, self.started_ns)
         self.last_input = None
 
-    def step(self, obs: Feedback, view: View) -> np.ndarray | None:
+    def _submit(self, frame: dict[str, np.ndarray]) -> Future[list[float]]:
+        return self.worker.submit(predict, self.engine, frame)
+
+    def _decode(self, values: list[float], obs: Feedback, previous: np.ndarray | None) -> list[float]:
+        return values
+
+    def step(
+        self, obs: Feedback, view: View, *, previous: np.ndarray | None = None
+    ) -> np.ndarray | None:
         if not self.active:
             raise RuntimeError("ACT 已交还控制权")
         now = time.perf_counter_ns()
@@ -195,6 +203,7 @@ class ACT:
                 return None
             raw = self.pending.result()
             self.pending = None
+            raw = self._decode(raw, obs, previous)
             action_request(raw)
             action = np.asarray(raw, dtype=float)
             self.last_input = {**self.in_flight, "age_ms": (now - self.submitted_ns) / 1e6}
@@ -212,7 +221,7 @@ class ACT:
                 "wrist_ns": view.wrist_ns,
                 "state": obs.state.tolist(),
             }
-            self.pending = self.worker.submit(predict, self.engine, frame)
+            self.pending = self._submit(frame)
         elif now - min(self.last_pair) > MAX_SAMPLE_AGE_S * 1e9:
             raise RuntimeError("ACT 等待新图像超时")
         return action

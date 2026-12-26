@@ -234,7 +234,15 @@ def test_history_reduces_score_but_does_not_veto_white(table):
         replace(after, obstacles=(np.zeros((3, 2)),)).require_resolved()
 
 
-@pytest.mark.parametrize("args", [["run", "--execute", "--policy", "never"], ["demo", "--until", "hover"]])
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["run", "--execute", "--policy", "never"],
+        ["demo", "--until", "hover"],
+        ["preview", "--refine-s"],
+        ["run", "--execute", "--scripted", "--refine-s"],
+    ],
+)
 def test_validation_never_loads_policy_or_devices(args, monkeypatch):
     monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: True)
     monkeypatch.setattr(cli.visual, "calibration", Mock(side_effect=AssertionError("device access")))

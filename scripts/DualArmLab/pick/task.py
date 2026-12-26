@@ -9,9 +9,12 @@ from typing import TYPE_CHECKING, Protocol
 
 import numpy as np
 
-from ..hover_trial import TABLE_Z
+from .. import s_handoff
+from ..hover_trial import TABLE_Z, TRIAL_GAP_MM
 from ..hover_vision import SIDE_MM
 from ..interface import FPS, action_request
+from .aligned import AlignedDriver
+from .hover_loop import TOLERANCE_MM, refine
 from .plan import MIN_GAP, PICK_Z, Path, Planner, Route, Until, _jaw, check_drop_height
 from .policy import ACT, settle_offset
 from .scene import Scene, detect_rim, distance, match
@@ -52,14 +55,27 @@ class Options:
     blocks: int = 1
     retries: int = 0
     seconds: int = 25
+    refine_s: bool = False
 
     def __post_init__(self) -> None:
         if not 1 <= self.blocks <= 4 or self.retries not in (0, 1) or not 1 <= self.seconds <= 60:
             raise ValueError("支持 1–4 块、0 或 1 次补抓、1–60 秒抓取时间")
+        if self.refine_s and (self.blocks != 1 or self.retries):
+            raise ValueError("S 纠偏仅支持单块悬停或单次 ACT 抓放，不补抓")
         if self.until not in ("hover", "grasp", "place"):
             raise ValueError("未知任务终点")
         if (self.until != "place" and self.blocks > 1) or (self.until == "hover" and self.retries):
             raise ValueError("多块任务需要 place，悬停不支持重试")
+
+    @property
+    def refined_grasp(self) -> bool:
+        return self.refine_s and self.until in ("grasp", "place")
+
+    def check_driver(self, driver: Driver, planner: Planner) -> None:
+        if self.refined_grasp and (
+            not isinstance(driver, AlignedDriver) or driver.arm is not planner.arm or driver.active
+        ):
+            raise ValueError("闭环抓取需要已绑定本机且尚未接管的增量 ACT")
 
 
 @dataclass
@@ -87,6 +103,7 @@ class Task:
     """从预检路线开始，一次任务只用一套执行器和一份 J6 接触状态。"""
 
     def __init__(self, io: Station, planner: Planner, driver: Driver, options: Options) -> None:
+        options.check_driver(driver, planner)
         self.io = io
         self.planner = planner
         self.driver = driver
@@ -247,7 +264,21 @@ class Task:
         self.io.event("G", centre_mm=centre.tolist(), xy_error_mm=xy, z_error_mm=z)
         return True
 
+    def _check_refined_start(self, target: Cube) -> None:
+        # 保存 S 图像、重置模型和等待首次推理时，反馈可能已变化。
+        fb = self.io.feedback
+        delta = self.centre() - target.top_mm
+        error = float(np.linalg.norm(delta - [0, 0, TRIAL_GAP_MM]))
+        if not np.isfinite(error) or error > TOLERANCE_MM or not s_handoff.accepts(
+            delta[2], np.linalg.norm(delta[:2]), fb.state[5],
+            contact=fb.contact, target_opening=self.planner.opening,
+        ):
+            raise ValueError("ACT 首次动作前 S 反馈已偏离，停止接管")
+
     def _grasp(self, scene: Scene, route: Route) -> bool:
+        waiting_first = self.options.refined_grasp
+        if waiting_first:
+            self._check_refined_start(route.target)
         judge = GripJudge()
         self.counts.attempts += 1
         self.io.event("takeover", driver=self.driver.name, attempt=self.counts.attempts)
@@ -259,12 +290,19 @@ class Task:
             for _ in range(self.options.seconds * FPS):
                 if time.monotonic() >= deadline:
                     break
+                if waiting_first:
+                    self._check_refined_start(route.target)
                 feedback = self.io.feedback
                 view = self.io.view()
                 result = judge.observe(feedback, self.centre(), view)
                 if result is not None:
                     break
-                raw = self.driver.step(feedback, view)
+                if isinstance(self.driver, ACT):
+                    raw = self.driver.step(feedback, view, previous=self.command.copy())
+                else:
+                    raw = self.driver.step(feedback, view)
+                if raw is not None:
+                    waiting_first = False
                 if raw is not None and isinstance(self.driver, ACT) and self.driver.last_input:
                     self.io.event("prediction", **self.driver.last_input, action=raw.tolist())
                 request = self._request(self.command if raw is None else raw, scene, route.target)
@@ -311,15 +349,18 @@ class Task:
         for retry in range(self.options.retries + 1):
             self.io.event("target", cube_mm=route.target.top_mm.tolist(), retry=retry, score=route.score)
             self._follow(route.approach, scene)
+            if self.options.refine_s:
+                refine(self, scene, route.target)
             actual = self.centre()
-            if (
-                not 50 <= actual[2] - route.target.top_mm[2] <= 100
-                or np.linalg.norm(actual[:2] - route.target.top_mm[:2]) > 28
-                or self.io.feedback.contact
-                or abs(self.io.feedback.state[5] - self.planner.opening) > 2
+            delta = actual - route.target.top_mm
+            if not s_handoff.accepts(
+                delta[2],
+                np.linalg.norm(delta[:2]),
+                self.io.feedback.state[5],
+                contact=self.io.feedback.contact,
+                target_opening=self.planner.opening,
             ):
                 raise ValueError("悬停反馈未满足接手条件")
-            delta = actual - route.target.top_mm
             self.io.event(
                 "S",
                 actual_mm=actual.tolist(),

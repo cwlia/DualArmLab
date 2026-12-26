@@ -154,7 +154,7 @@ class Planner:
                 near = np.linalg.norm(xy - other.top_mm[:2], axis=2).min(axis=1) < 29
                 if np.any(low[near] < SIDE_MM + 10):
                     raise ValueError(f"{path.phase} 可能碰到其它方块")
-            if scene.obstacles and any(
+            if scene.exclusions and any(
                 scene.obstacle_gap(p) < 29 for pair in xy[low < SIDE_MM + 10] for p in pair
             ):
                 raise ValueError(f"{path.phase} 指尖接近未确认的框外障碍物")
@@ -203,7 +203,7 @@ class Planner:
             raise ValueError("复拍目标距框边过近，张爪空间不足")
         if min(scene.obstacle_gap(route.target.top_mm), fresh.obstacle_gap(target.top_mm)) < MIN_GAP:
             raise ValueError("复拍发现未确认的框外障碍物，张爪空间不足")
-        if scene.rim is not None or scene.obstacles:
+        if scene.rim is not None or scene.exclusions:
             self.check(route.paths, scene, route.target)
         return scene
 
