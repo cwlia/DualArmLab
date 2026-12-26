@@ -303,11 +303,18 @@ def _hardware(
         raise ValueError("主摄设备或格式与标定轮次不匹配")
     with ExitStack() as stack:
         driver = Scripted()
+        aligned = None
         if args.mode == "run" and args.policy:
-            engine = _engine(args, stack)
             worker = stack.enter_context(ThreadPoolExecutor(max_workers=1, thread_name_prefix="act"))
-            worker.submit(rollout.smoke_test, engine, 3).result()
-            driver = ACT(engine, worker)
+            if (args.policy.expanduser() / "aligned.json").is_file():
+                from .aligned import load_aligned
+
+                aligned = load_aligned(args.policy.expanduser().resolve(), args.device, worker)
+                driver = aligned
+            else:
+                engine = _engine(args, stack)
+                worker.submit(rollout.smoke_test, engine, 3).result()
+                driver = ACT(engine, worker)
         cameras = stack.enter_context(record_video.open_cameras(specs))
         follower = stack.enter_context(devices.open_follower(cfg))
         fk = hover_trial.ServoFK(follower.bus)
@@ -322,6 +329,8 @@ def _hardware(
         state = np.array(rows[-1]["state"])
         raw = turns.planned(rows[-1]["follower_raw"])
         robot = trial.setup.arm
+        if aligned is not None:
+            aligned.bind(robot, rows[-1], trial.setup.camera.intrinsics.calibration_id, args.opening)
         height = float(robot.forward(state, require_down=False)[:, 2].min())
         contact_z = height if abs(height - hover_trial.TABLE_Z) <= 5 else None
         if contact_z is not None:
@@ -375,11 +384,20 @@ def run(args: Namespace) -> None:
     if args.mode == "evaluate":
         _evaluate(args, _output(args))
         return
-    if args.speed is None:
-        args.speed = 1.0 if getattr(args, "policy", None) else 2.0
     options = Options(
-        args.until, getattr(args, "blocks", 1), getattr(args, "retries", 0), getattr(args, "seconds", 25)
+        args.until,
+        getattr(args, "blocks", 1),
+        getattr(args, "retries", 0),
+        getattr(args, "seconds", 25),
+        refine_s=getattr(args, "refine_s", False),
     )
+    if args.speed is None:
+        args.speed = 1.0 if options.refined_grasp or getattr(args, "policy", None) else 2.0
+    if options.refined_grasp and (args.speed != 1.0 or args.opening != 20.0):
+        raise ValueError("闭环抓取预检与执行均需 1 倍速和 20% 张爪")
+    if options.refined_grasp and args.mode != "preview":
+        if args.mode != "run" or not args.policy or not (args.policy.expanduser() / "aligned.json").is_file():
+            raise ValueError("闭环抓取需指定本地增量 ACT 策略，禁止使用脚本替身")
     if not 16 <= args.opening <= 26:
         raise ValueError("预张开度只能在 16 至 26%")
     if args.mode == "demo" and args.output is None:

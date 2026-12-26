@@ -74,7 +74,9 @@ def _fit(
     return Cube(top, project(top)[0], error)
 
 
-def candidates(camera: TopCalibration, image: np.ndarray, *, bottom_mm: float = 0.0) -> list[Cube]:
+def candidates(
+    camera: TopCalibration, image: np.ndarray, *, bottom_mm: float = 0.0, max_fit_px: float = 1.25
+) -> list[Cube]:
     """返回当前帧完整候选。bottom_mm 仅用于检验已知高度假设，不推断深度。"""
     if camera.intrinsics.image_wh != (640, 480) or image.shape != IMAGE_SHAPE or image.dtype != np.uint8:
         raise ValueError("请使用主摄原始 640 × 480 BGR 帧")
@@ -93,7 +95,7 @@ def candidates(camera: TopCalibration, image: np.ndarray, *, bottom_mm: float = 
     )
     hits = []
     for p in contours:
-        cube = fit_contour(camera, p, gray, threshold, bottom_mm=bottom_mm, scale=scale)
+        cube = fit_contour(camera, p, gray, threshold, bottom_mm=bottom_mm, scale=scale, max_fit_px=max_fit_px)
         if cube is not None:
             hits.append(cube)
     return hits
@@ -107,6 +109,7 @@ def fit_contour(
     *,
     bottom_mm: float = 0.0,
     scale: float = 1.0,
+    max_fit_px: float = 1.25,
 ) -> Cube | None:
     """全图和框内局部分割共用同一套单块几何、实心度和投影误差检查。"""
     if not 270 <= cv2.contourArea(p) / scale**2 <= 1350 or (p < 3).any() or (p >= [637, 477]).any():
@@ -124,7 +127,7 @@ def fit_contour(
     if np.mean(gray[y : y + h, x : x + w][mask != 0] < threshold) < 0.94:
         return None
     try:
-        return _fit(camera, p, bottom_mm)
+        return _fit(camera, p, bottom_mm, max_fit_px=max_fit_px)
     except ValueError:
         # 例如其他暗色物体的投影落在相机标定工作区之外。
         return None

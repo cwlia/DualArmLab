@@ -13,6 +13,7 @@ from ..calibration import live_xyz, positions
 from ..calibration.preview_text import _cjk_font, _lines
 from ..hover_vision import FRAMES, SIDE_MM, Cube, candidates
 from . import interior
+from .self_parts import self_boxes
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -59,6 +60,7 @@ class Rim:
     pixels: np.ndarray
     xy: np.ndarray
     height_mm: float
+    blue: bool = False
 
     def clearance(self, xy: np.ndarray) -> float:
         """正值在框内，负值在框外。保守留出圆角和边沿。"""
@@ -67,6 +69,8 @@ class Rim:
     def check(self, other: Rim, tolerance: float = 5) -> None:
         """投放需要稳定的框位。检测差异本身不能证明实物移动。"""
         deviation = np.linalg.norm(self.xy - _align(other.xy, self.xy), axis=1)
+        if self.blue != other.blue:
+            raise ValueError("投放框颜色识别不一致，请检查遮挡")
         if self.height_mm != other.height_mm:
             raise ValueError("两次框沿高度配置不一致")
         if deviation.max() > tolerance:
@@ -105,9 +109,16 @@ class Scene:
     # 在台面及方块顶面反投影像素包围框，取两者凸包作为保守占用范围。
     obstacles: tuple[np.ndarray, ...] = ()
 
+    # 识别出机身不等于看到下方桌面。规划和复拍必须保留原投影范围。
+    self_occlusions: tuple[np.ndarray, ...] = ()
+
+    @property
+    def exclusions(self) -> tuple[np.ndarray, ...]:
+        return self.obstacles + self.self_occlusions
+
     def obstacle_gap(self, xy: np.ndarray) -> float:
         point = tuple(map(float, xy[:2]))
-        return min((-cv2.pointPolygonTest(poly, point, True) for poly in self.obstacles), default=math.inf)
+        return min((-cv2.pointPolygonTest(poly, point, True) for poly in self.exclusions), default=math.inf)
 
     @property
     def inside_label(self) -> str:
@@ -147,19 +158,22 @@ class Scene:
         return cls(tuple(outside), tuple(inside), rims[0] if rims else None, tuple(rims[1:]))
 
     def share_obstacle(self, fresh: Scene) -> tuple[Scene, Scene]:
-        """悬停和抓取只需避开白框。用两次所见的全部轮廓重新划分框内外，保留原方块对象。"""
+        """悬停和抓取只需避开投放框。用两次所见的全部轮廓重新划分框内外，保留原方块对象。"""
         rims = self.rims + fresh.rims
         obstacles = self.obstacles + fresh.obstacles
+        occlusions = self.self_occlusions + fresh.self_occlusions
         return (
             replace(
                 Scene.classify(self.outside + self.inside, rims),
                 unresolved=self.unresolved,
                 obstacles=obstacles,
+                self_occlusions=occlusions,
             ),
             replace(
                 Scene.classify(fresh.outside + fresh.inside, rims),
                 unresolved=fresh.unresolved,
                 obstacles=obstacles,
+                self_occlusions=occlusions,
             ),
         )
 
@@ -172,7 +186,7 @@ class Scene:
         if self.rim is fresh.rim:
             return
         if (self.rim is None) != (fresh.rim is None):
-            raise ValueError("白框可见性发生变化")
+            raise ValueError("投放框（白框或蓝框）可见性发生变化")
         if self.rim is not None and fresh.rim is not None:
             self.rim.check(fresh.rim)
 
@@ -190,7 +204,7 @@ class Scene:
         self.require_resolved()
         fresh.require_resolved()
         if self.rim is None or fresh.rim is None:
-            raise ValueError("撤离后没有看到完整白框，放置待核对")
+            raise ValueError("撤离后没有看到完整投放框（白框或蓝框），放置待核对")
         self.rim.check(fresh.rim)
         match([c for c in self.outside if c is not target], fresh.outside, 4)
         new = [c for c in fresh.inside if all(distance(c, old) > 5 for old in self.inside)]
@@ -200,10 +214,108 @@ class Scene:
         return new[0]
 
 
+def _verified_rim(camera, gray, points, height):
+    from .box_review import _gripper_plate
+    from .rim_check import plane
+
+    xy = plane(camera, points, height)
+    edges = np.roll(xy, -1, axis=0) - xy
+    lengths = np.linalg.norm(edges, axis=1)
+    sides = sorted((lengths[:2] + lengths[2:]) / 2)
+    if not (61 <= sides[0] <= 94 and 86 <= sides[1] <= 123):
+        return None
+    unit = edges / lengths[:, None]
+    if (
+        np.max(abs(lengths[:2] - lengths[2:])) > 9
+        or np.max(abs((unit * np.roll(unit, 1, axis=0)).sum(axis=1))) > 0.15
+        or _gripper_plate(gray, points)
+    ):
+        return None
+    return Rim(points, xy, height)
+
+
+def blue_rim(camera, image, height, guide=None):
+    """蓝色仅提供搜索初值。蓝盒疑似存在但四边未通过复核时，不用灰度兜底。"""
+    from .rim_check import plane, project
+
+    if image.shape != (480, 640, 3) or image.dtype != np.uint8:
+        return False, None
+    b, g, r = cv2.split(image)
+    mask = (cv2.subtract(b, cv2.max(g, r)) >= 16).astype(np.uint8)
+    contours = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]
+    proposals = [c for c in contours if cv2.contourArea(c) >= 4000]
+    if len(proposals) != 1:
+        return bool(proposals), None
+    hull = cv2.convexHull(proposals[0])[:, 0]
+    if len(hull) < 4 or (hull < 2).any() or (hull >= [638, 478]).any():
+        return True, None
+    xy = plane(camera, hull, height)
+    rect = cv2.minAreaRect(xy.astype(np.float32))
+    seed = project(camera, cv2.boxPoints(rect).astype(float), height + camera.table_d_m * 1000)
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    detector = cv2.createLineSegmentDetector(cv2.LSD_REFINE_STD)
+    points = positions.find_rim(gray, seed, detector)
+    if points is None:
+        # 色度边界可能因采样扩展约半个像素，微收初值后仍需独立拟合全部边。
+        points = positions.find_rim(gray, 0.99 * seed + 0.01 * seed.mean(0), detector)
+    if points is not None:
+        rim, retry = _blue_edges(camera, gray, mask, points, height, guide)
+        if not retry:
+            return True, rim
+    # 缩放可能截断斜边或让内侧采样落在提手孔上。用同帧原分辨率重拟合四边，
+    # 两次均有解时，每个角点的轴向差异限于 find_rim 的线段搜索带宽。
+    native = positions.find_rim(gray, seed, cv2.createLineSegmentDetector(cv2.LSD_REFINE_STD, 1.0))
+    if native is None or (points is not None and np.max(abs(native - points)) > 2.7):
+        return True, None
+    rim, _ = _blue_edges(camera, gray, mask, native, height, guide)
+    return True, rim
+
+
+def _blue_edges(camera, gray, mask, points, height, guide) -> tuple[Rim | None, bool]:
+    """返回通过全部检查的框沿，以及是否允许在同帧重拟合。"""
+    if (points < 2).any() or (points >= [638, 478]).any():
+        return None, False
+    if guide is not None:
+        points = _align(points, guide)
+        if np.linalg.norm(points - guide, axis=1).max() > 7:
+            return None, False
+    # 逐边检查内蓝外非蓝，排除遮挡、桌面投影和仅靠局部边线的误拟合。
+    t = np.linspace(0.18, 0.82, 32)[None, :, None]
+    edge = points[:, None] * (1 - t) + np.roll(points, 1, axis=0)[:, None] * t
+    delta = 0.07 * (points.mean(0) - edge)
+    inner = np.rint(edge + delta).astype(int)
+    outer = np.rint(edge - delta).astype(int)
+    for px in (inner, outer):
+        if (px < 0).any() or (px >= [640, 480]).any():
+            return None, False
+    outside_ok = np.mean(mask[outer[..., 1], outer[..., 0]] == 0, axis=1)
+    if np.min(outside_ok) < 0.75:
+        return None, False
+    inside_ok = np.mean(mask[inner[..., 1], inner[..., 0]] == 1, axis=1)
+    # 至少两条边的蓝色内壁与相邻盒底存在亮度差，拒绝均匀蓝色平面。
+    levels = []
+    for depth in (1, 6):
+        x, y = np.rint(edge + depth * delta).astype(int).transpose(2, 0, 1)
+        levels.append(np.ma.median(np.ma.masked_where(mask[y, x] == 0, gray[y, x]), axis=1).filled(0.0))
+    if np.count_nonzero((levels[1] > 0) & (abs(levels[0] - levels[1]) >= 6)) < 2:
+        return None, False
+    rim = _verified_rim(camera, gray, points, height)
+    if rim is None:
+        return None, False
+    if np.min(inside_ok) < 0.75:
+        # 仅在外侧全非蓝且内侧总共只差一个采样点时复查。第二次仍需每边至少 75%。
+        deficit = np.maximum(0.75 - inside_ok, 0).sum()
+        return None, bool(np.all(outside_ok == 1) and deficit <= 1 / t.shape[1])
+    return replace(rim, blue=True), False
+
+
 def detect_rim(
     camera: TopCalibration, image: np.ndarray, height_mm: float, guide: np.ndarray | None = None
 ) -> Rim | None:
     """在当前帧重新拟合四条边。引导框只提供初值，不沿用旧坐标。"""
+    seen, blue = blue_rim(camera, image, height_mm, guide)
+    if seen:
+        return blue
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
     detector = cv2.createLineSegmentDetector(cv2.LSD_REFINE_STD)
     if guide is not None:
@@ -221,24 +333,9 @@ def detect_rim(
         points = positions.find_rim(view, proposal, detector)
         if points is None:
             continue
-        xy = np.array(
-            [camera.pixel_to_base(p, height_mm=height_mm, image_wh=(640, 480))[:2] * 1000 for p in points]
-        )
-        edges = np.roll(xy, -1, axis=0) - xy
-        lengths = np.linalg.norm(edges, axis=1)
-        sides = sorted((lengths[:2] + lengths[2:]) / 2)
-        if not (61 <= sides[0] <= 94 and 86 <= sides[1] <= 123):
-            continue
-        unit = edges / lengths[:, None]
-        if (
-            np.max(abs(lengths[:2] - lengths[2:])) > 9
-            or np.max(abs((unit * np.roll(unit, 1, axis=0)).sum(axis=1))) > 0.15
-        ):
-            continue
-        from .box_review import _gripper_plate
-
-        if not _gripper_plate(gray, points):
-            return Rim(points, xy, height_mm)
+        rim = _verified_rim(camera, gray, points, height_mm)
+        if rim is not None:
+            return rim
     return None
 
 
@@ -288,6 +385,9 @@ def rim_series(camera, frames, height_mm, until):
     """只选择完整的一次拟合序列，不从多组里拼接命中帧。"""
     from . import box_review
 
+    blue = [blue_rim(camera, frame, height_mm) for frame in frames]
+    if any(seen for seen, _ in blue):
+        return [rim for _, rim in blue]
     samples = []
     rims: list[Rim] = []
     # 一旦采用彩色侧壁证据，后续帧不能再切回可能位于盒底的线段。
@@ -393,7 +493,7 @@ def grasp_candidates(camera, frames, groups, rims):
 def placement_scene(camera, frames, groups, rims):
     """只检查框口和内部占用。即使桌面上已经没有目标也能复核投放区。"""
     if len(frames) != FRAMES or len(rims) != FRAMES:
-        raise ValueError("投放需要连续六帧完整白框")
+        raise ValueError("投放需要连续六帧完整投放框（白框或蓝框）")
     inside = []
     for group in groups:
         row = []
@@ -414,13 +514,14 @@ def assemble(camera, frames, groups, rims, until, *, inside_only=False):
     groups = [list(group) for group in groups]
     if until == "place" and rims:
         if len(rims) < len(frames):
-            raise ValueError(f"投放需要连续识别白框，本次仅 {len(rims)}/{len(frames)} 帧，请露出框口四边")
+            raise ValueError(f"投放需要连续识别投放框（白框或蓝框），本次仅 {len(rims)}/{len(frames)} 帧，请露出框口四边")
         for current in rims[1:]:
             rims[0].check(current)
     # 按当帧框沿补检，再做原有六帧一一匹配。任何一帧发现未解释占用都要保留。
     from .cluster_fit import outside_obstacles, recover
 
     warnings = []
+    components = []
     boxes = set()
     if rims and len(rims) == len(frames):
         for group, frame, rim in zip(groups, frames, rims, strict=True):
@@ -430,12 +531,21 @@ def assemble(camera, frames, groups, rims, until, *, inside_only=False):
                 group.extend(more)
             extra, unknown = interior.inspect(camera, frame, rim, group)
             boxes.update(rejected)
+            if rejected:
+                components.append(self_boxes(frame, set(rejected)))
             group.extend(extra)
             warnings.append(unknown)
     if not inside_only and (until != "place" or not rims):
         for frame, group in zip(frames, groups, strict=True):
             boxes.update(outside_obstacles(frame, group, rims))
-    obstacles = _footprints(camera, boxes)
+    confirmed = set()
+    if len(components) == len(frames) == FRAMES and all(len(row) == 2 for row in components):
+        # 每帧都须独立认出整套组件，且两处包围框在整组内稳定。
+        bounds = np.array([sorted(row) for row in components])
+        if np.ptp(bounds, axis=0).max() <= 3:
+            confirmed = set.union(*components)
+    obstacles = _footprints(camera, boxes - confirmed)
+    occlusions = _footprints(camera, confirmed)
     unresolved = interior.summarize(warnings)
     first = sorted(groups[0], key=lambda c: tuple(c.pixel))
     samples = [match(first, group) for group in groups]
@@ -451,7 +561,7 @@ def assemble(camera, frames, groups, rims, until, *, inside_only=False):
             )
         )
     scene = Scene.classify(cubes, rims[:1] if until == "place" else rims)
-    return replace(scene, unresolved=unresolved, obstacles=obstacles)
+    return replace(scene, unresolved=unresolved, obstacles=obstacles, self_occlusions=occlusions)
 
 
 def annotate(

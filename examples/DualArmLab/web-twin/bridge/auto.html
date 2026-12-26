@@ -1,0 +1,405 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>自动抓取 · DualArmLab</title>
+<style>
+*{box-sizing:border-box}
+:root{--ink:#173735;--muted:#526965;--edge:#d8e4e1;--teal:#08796a;--soft:#ecf7f4;--red:#af342a}
+body{margin:0;color:var(--ink);background:#f3f7f6;font:14px/1.55 system-ui,"Noto Sans CJK SC",sans-serif}
+h1,h2,p,figure,ul{margin:0} h1{font-size:19px}h2{font-size:16px} a{color:var(--teal);text-decoration:none}
+button,a{font:inherit;font-weight:600;cursor:pointer;touch-action:manipulation}
+button{display:inline-flex;align-items:center;justify-content:center;gap:7px;min-height:43px;padding:9px 12px;border:1px solid #b7ceca;border-radius:9px;background:white;color:var(--teal)}
+button:enabled:hover{background:var(--soft)}button:disabled{opacity:.45;cursor:not-allowed}
+a:hover{text-decoration:underline} :focus-visible{outline:3px solid #418ec8;outline-offset:3px}
+[hidden]{display:none!important}
+.wrap{width:min(1440px,94vw);margin:auto}
+header{background:white;border-bottom:1px solid var(--edge);position:sticky;top:0;z-index:5}
+.row,.brand,.bar,.heading{display:flex;align-items:center;gap:12px}
+.bar,.heading{justify-content:space-between}.bar{min-height:72px;flex-wrap:wrap;padding:10px 0}
+.brand{font-size:18px;font-weight:750;letter-spacing:-.4px}
+.brand>svg{width:36px;height:36px}h1{padding-left:14px;border-left:1px solid var(--edge)}
+.heading{padding:15px 18px;flex-wrap:wrap;gap:6px}
+.hint,small{color:var(--muted);font-size:13px}.hint{font-weight:400}
+#stop{color:white;background:#b43c30;border-color:#b43c30;min-width:128px}
+#stop:enabled:hover{background:#952f26}#stop:before{content:"";width:11px;height:11px;background:currentColor;border-radius:2px}
+#stop:disabled{color:#795953;background:#f8eeeb;border-color:#ead8d3;opacity:1}
+#warning{background:#fff1d7;color:#763b02;border:1px solid #f1ce93;padding:11px 14px;border-radius:8px;font-weight:650;margin-bottom:10px}
+#warning.danger{background:#ffeee9;border-color:#f4c1b6;color:#982d1c}
+#warning,#error,#detail,.record,#folder{overflow-wrap:anywhere;white-space:pre-line}
+#network,.signal{display:inline-flex;align-items:center;gap:7px;font-size:13px;color:var(--muted)}
+#network::before,.signal::before{content:"";display:block;width:7px;height:7px;background:#9caba9;border-radius:50%}
+#network.on::before,.signal.on::before{background:#09a088;box-shadow:0 0 0 3px #dcf4ef}
+#network.off{color:var(--red)}#network.off:before{background:var(--red)}
+main.wrap{display:grid;grid-template-columns:minmax(0,1fr) minmax(320px,26%);grid-template-rows:max-content 1fr;align-items:start;gap:18px;padding:20px 0 32px}
+section,aside,.stack{min-width:0}
+.stack{display:flex;flex-direction:column;gap:16px}.card{background:white;border:1px solid var(--edge);border-radius:14px;box-shadow:0 2px 4px #17373504;overflow:hidden}
+.cameras{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
+.tag{font-size:12px;font-weight:600;letter-spacing:.8px;color:var(--teal);background:var(--soft);padding:3px 8px;border-radius:6px}
+.frame{display:grid;place-items:center;position:relative;overflow:hidden;background:#e9f0ef;isolation:isolate}
+.camera{aspect-ratio:4/3}.frame img{position:absolute;width:100%;height:100%;object-fit:contain;inset:0;background:#182523;z-index:1}
+.empty{display:grid;place-items:center;gap:12px;color:#587571;font-size:13px;text-align:center;padding:20px}
+.empty svg{width:52px;height:52px;stroke:#6f928c;fill:none;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
+.frame:before{content:"";position:absolute;inset:0;background-image:linear-gradient(#8eb4ae1c 1px,transparent 1px),linear-gradient(90deg,#8eb4ae1c 1px,transparent 1px);background-size:30px 30px;background-position:center;z-index:-1}
+.marked{min-height:170px}.marked.loaded{aspect-ratio:99/48;min-height:0}
+#zoom{font-size:13px;padding:4px 11px;min-height:31px}
+#shade{position:fixed;inset:0;background:#0d242ba6;z-index:3}
+#markedCard.large{position:fixed;inset:auto 4vw 3vh;z-index:4;max-height:72vh;overflow:auto;margin:auto;width:min(92vw,1300px)}
+#markedCard.large .marked{aspect-ratio:99/48;max-height:calc(72vh - 64px)}
+#markedCard.large .heading{position:sticky;top:0;background:white;z-index:2}
+#markedCard.large img{background:#15202d}
+.controls{padding:18px}
+#state{background:var(--soft);color:var(--teal);padding:4px 9px;border-radius:6px;font-size:13px;font-weight:600}
+#state.warn{color:#904507;background:#fff0da}#state.bad{color:var(--red);background:#ffece6}
+#phase:empty{display:none}#phase{font-weight:650;margin-top:11px;color:var(--teal);overflow-wrap:anywhere}
+#detail{margin:9px 0 14px;color:var(--muted)}
+#error{color:var(--red);margin:10px 0}
+.pair{display:grid;grid-template-columns:1fr 1fr;gap:9px}
+.primary{color:white;background:var(--teal);border-color:var(--teal)}
+.primary:enabled:hover{background:#056253}
+.wide{width:100%}
+.group{border-top:1px solid var(--edge);margin-top:16px;padding-top:15px;display:grid;gap:10px}
+.group small{display:block}
+#close{padding:0 4px;border:0;min-height:25px;font-size:13px}
+.guide{font-size:13px;color:var(--muted);line-height:1.85}
+.guide strong{color:var(--ink)}kbd{font:600 12px ui-monospace,monospace;color:#26524c;border:1px solid #d8e6e2;border-radius:4px;background:#f2f7f6;padding:1px 4px}
+#history{list-style:none;padding:0 18px 14px;max-height:330px;overflow:auto}
+.record{border-top:1px solid var(--edge);padding:10px 0;font-size:13px}
+.record strong{display:block;font-size:13px;margin-bottom:4px;font-variant-numeric:tabular-nums}
+#folder{font:12px/1.55 ui-monospace,monospace;margin-top:4px;word-break:break-all}
+details{padding:12px 18px;border-top:1px solid var(--edge);color:var(--muted);font-size:13px}summary{cursor:pointer}
+@media(max-width:1040px){
+  .wrap{width:96vw}.heading{padding:12px}.hint{font-size:12px}.cameras{gap:10px}
+  main.wrap{gap:12px;grid-template-columns:minmax(0,1fr) 306px}.controls{padding:14px}
+}
+@media(max-width:800px){
+  main.wrap{grid-template-columns:minmax(0,1fr);padding-top:12px}.wrap{width:94vw}
+  .bar{gap:8px}.brand{gap:8px;font-size:16px}h1{font-size:17px;padding-left:9px}
+  .brand>svg{width:30px;height:30px}#stop{min-width:105px}
+  #network{font-size:12px}#markedCard{order:1}aside.stack{display:contents}
+  .records{order:2}.controls{order:0}.cameras{order:-1}
+  #warning{max-height:22vh;overflow:auto;font-size:13px}.tag{display:none}
+}
+@media(max-width:570px){
+  .bar{display:grid;grid-template-columns:1fr auto}.bar>.row{display:contents}
+  .bar a{grid-row:2;font-size:13px}#network{grid-column:2;justify-self:end}
+  #stop{grid-column:2;grid-row:1;min-height:39px}.heading{padding:9px 10px}
+  .cameras .heading h2{font-size:14px}.cameras .signal{font-size:11px}
+  .empty{font-size:11px;padding:10px;gap:5px}.empty svg{width:32px;height:32px}
+  .marked.loaded{aspect-ratio:99/48}
+  #markedCard.large .marked{overflow:auto;display:block;aspect-ratio:auto}
+  #markedCard.large img{position:relative;display:block;width:990px;height:auto}
+}
+</style>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="cameraIcon" viewBox="0 0 48 48">
+    <path d="M5 15V6h9m20 0h9v9M5 33v9h9m20 0h9v-9"/>
+    <rect x="11" y="15" width="26" height="19" rx="4"/>
+    <circle cx="24" cy="24.5" r="5"/><path d="M19 15l2-4h6l2 4"/>
+  </symbol>
+</svg>
+<header>
+  <div class="wrap">
+    <div class="bar">
+      <div class="brand">
+        <svg viewBox="0 0 96 96" aria-hidden="true">
+          <rect x="3" y="3" width="90" height="90" rx="23" fill="#08796a"/>
+          <path d="M21 73h34M32 72l18-31-24-15-10 15M50 41l18-10 10 6m-10-6-2-11" fill="none" stroke="white" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
+          <circle cx="50" cy="41" r="8" fill="#a5f6dd"/>
+          <circle cx="73" cy="71" r="10" fill="#e6483a" stroke="white" stroke-width="4"/>
+        </svg>
+        DualArmLab<h1>自动抓取</h1>
+      </div>
+      <div class="row">
+        <a href="/#live">← 返回实机采集</a>
+        <span id="network">正在连接</span>
+        <button id="stop" type="button" data-action="stop" disabled>停止运行</button>
+      </div>
+    </div>
+    <div id="warning" role="alert" hidden></div>
+  </div>
+</header>
+<div id="shade" hidden></div>
+<main class="wrap">
+  <section class="cameras" aria-label="双摄预览">
+    <figure class="card">
+      <figcaption class="heading"><h2>主摄</h2><span id="topSignal" class="signal">未开启</span></figcaption>
+      <div class="frame camera">
+        <div class="empty"><svg><use href="#cameraIcon"/></svg><span>桌面与投放区</span></div>
+        <img id="top" alt="主摄实时画面" hidden>
+      </div>
+    </figure>
+    <figure class="card">
+      <figcaption class="heading"><h2>腕摄</h2><span id="wristSignal" class="signal">未开启</span></figcaption>
+      <div class="frame camera">
+        <div class="empty"><svg><use href="#cameraIcon"/></svg><span>夹爪与方块</span></div>
+        <img id="wrist" alt="腕摄实时画面" hidden>
+      </div>
+    </figure>
+  </section>
+  <aside class="stack" style="grid-column:-2/-1;grid-row:1/span 2">
+    <section class="card controls">
+      <div class="heading" style="padding:0"><h2>本轮操作</h2><span id="state" role="status">连接中</span></div>
+      <p id="phase"></p>
+      <p id="detail">正在读取工位状态。</p>
+      <div id="error" role="alert" hidden></div>
+      <div class="row" style="justify-content:space-between;margin-bottom:8px">
+        <strong>双摄预检</strong>
+        <button id="close" data-action="close" disabled>关闭预览</button>
+      </div>
+      <div class="pair">
+        <button class="primary" id="open" data-action="open" disabled>开启预览</button>
+        <button id="scan" data-action="scan" disabled>重新识别</button>
+      </div>
+      <div class="group">
+        <div class="row" style="justify-content:space-between"><strong>单块任务</strong><span class="tag">C01 · ACT 0704</span></div>
+        <div class="pair">
+          <button id="hover" data-action="hover" disabled>仅到 S 点</button>
+          <button id="place" class="primary" data-action="place" disabled>完整取放</button>
+        </div>
+        <small>仅到 S 点会停在方块上方。完整取放由 ACT 从 S 接管至 H，验抓通过后由程序放入盒中并撤离。</small>
+      </div>
+      <div class="group guide">
+        <strong>现场终端确认</strong>
+        <div>核对标记图并清空运动范围。按终端提示输入 <kbd>HOVER</kbd> 或 <kbd>PLACE</kbd>。</div>
+        <div>完整取放到 S 后，目视确认对中再输入 <kbd>PICK</kbd>。结束时按提示托稳从臂、避开夹口，再输入 <kbd>RELEASE</kbd>。</div>
+      </div>
+    </section>
+    <section class="card records">
+      <div class="heading"><h2>最近记录</h2></div>
+      <ul id="history"><li class="hint">暂无记录</li></ul>
+      <details id="pathBox" hidden><summary>本轮日志目录</summary><div id="folder"></div></details>
+    </section>
+  </aside>
+  <section class="card" id="markedCard">
+    <div class="heading">
+      <div class="row"><h2>预检标记图</h2><span class="hint">静态快照</span></div>
+      <button id="zoom" aria-expanded="false" disabled>查看大图</button>
+    </div>
+    <div class="frame marked">
+      <div class="empty"><svg viewBox="0 0 48 48"><path d="M5 15V6h9m20 0h9v9M5 33v9h9m20 0h9v-9M24 12v24M12 24h24"/><circle cx="24" cy="24" r="8"/></svg><span>开启预览后会自动识别方块和投放区</span></div>
+      <img id="selection" alt="本次预检的选块与投放标记图" hidden>
+    </div>
+  </section>
+</main>
+<script>
+'use strict'
+const key='__KEY__'
+const $ = id => document.getElementById(id)
+const names = {
+  idle:'待机',starting:'正在启动',preview:'预览中',scanning:'正在识别',ready:'预检就绪',
+  confirm:'等待现场确认',running:'执行中',holding:'保持上力',stopping:'正在停止',error:'请检查'
+}
+const headers = {'X-Bridge':key}
+const actions = Array.from(document.querySelectorAll('button[data-action]'))
+const imageNames = ['top','wrist','selection']
+let state = null, connected = false, busy = false, stopping = false, serial = 0
+let lastApplied = 0, lastHistory = '', imageEpoch = 0
+const requests = new Map(), urls = new Map()
+function write(id,value) {
+  const text = value || ''
+  if ($(id).textContent !== text) $(id).textContent = text
+}
+function alertUser(message) {
+  write('error',message)
+  $('error').hidden = !message
+}
+function controls() {
+  for (const button of actions) {
+    const action = button.dataset.action
+    const can = state?.can?.includes(action) === true
+    button.disabled = action === 'stop' ? !can || stopping : !can || busy || stopping || !connected
+  }
+}
+function warn() {
+  const messages = []
+  if (!connected) messages.push('状态连接中断。请查看现场终端，勿重复启动。')
+  if (state?.state === 'holding') messages.push('正在保持上力。请按终端提示托稳从臂并避开夹口，再输入 RELEASE 卸力。')
+  if (state?.state === 'stopping' || stopping) messages.push('已请求停止，请在现场查看终端，等待确认卸力。')
+  if (state?.state === 'confirm') messages.push('请核对预检标记和现场环境，按独立终端的当前提示操作。')
+  $('warning').hidden = !messages.length
+  $('warning').className = connected && state?.state === 'confirm' ? '' : 'danger'
+  write('warning',messages.join(' '))
+}
+function clearImage(name) {
+  requests.get(name)?.abort()
+  const img = $(name)
+  img.hidden = true
+  img.removeAttribute('src')
+  if (urls.has(name)) URL.revokeObjectURL(urls.get(name))
+  urls.delete(name)
+  if (name === 'selection') {
+    $('zoom').disabled = true
+    img.parentElement.classList.remove('loaded')
+    if ($('markedCard').classList.contains('large')) zoom(false)
+  } else {
+    $(name+'Signal').className = 'signal'
+    write(name+'Signal',state?.images?.[name] ? '等待画面' : '未开启')
+  }
+}
+async function image(name) {
+  if (requests.has(name) || !connected || !state?.images?.[name]) return
+  const controller = new AbortController()
+  requests.set(name,controller)
+  const timeout = setTimeout(() => controller.abort(),2000)
+  const epoch = imageEpoch
+  let src
+  try {
+    const response = await fetch('/auto/image/'+name,{headers,cache:'no-store',signal:controller.signal})
+    if (!response.ok) throw Error()
+    src = URL.createObjectURL(await response.blob())
+    const probe = new Image()
+    probe.src = src
+    await probe.decode()
+    if (epoch !== imageEpoch || !connected || !state.images?.[name]) return
+    const img = $(name)
+    const previous = urls.get(name)
+    img.src = src
+    urls.set(name,src)
+    src = null
+    img.hidden = false
+    if (previous) URL.revokeObjectURL(previous)
+    if (name === 'selection') {
+      $('zoom').disabled = false
+      img.parentElement.classList.add('loaded')
+    } else {
+      $(name+'Signal').className = 'signal on'
+      write(name+'Signal','已连接')
+    }
+  } catch {
+    if (epoch === imageEpoch) clearImage(name)
+  } finally {
+    if (src) URL.revokeObjectURL(src)
+    clearTimeout(timeout)
+    requests.delete(name)
+  }
+}
+function zoom(large) {
+  $('shade').hidden = !large
+  document.querySelector('.controls').inert = large
+  document.querySelector('.records').inert = large
+  $('markedCard').classList.toggle('large',large)
+  $('zoom').setAttribute('aria-expanded',String(large))
+  write('zoom',large?'收起大图':'查看大图')
+  if (!large) $('markedCard').scrollTop = 0
+}
+$('zoom').onclick = () => zoom(!$('markedCard').classList.contains('large'))
+$('shade').onclick = () => zoom(false)
+document.addEventListener('keydown',e => { if (e.key === 'Escape') zoom(false) })
+function render(data,id) {
+  if (id < lastApplied) return
+  if (state && data.session === state.session && data.revision < state.revision) return
+  lastApplied = id
+  const reset = !state || data.session !== state.session
+  const newImage = reset || data.folder !== state.folder || data.revision !== state.revision
+  state = data
+  connected = true
+  $('network').className = 'on'
+  write('network','本地已连接')
+  write('state',names[data.state] || data.state)
+  $('state').className = data.state === 'error' || data.state === 'holding' ? 'bad' : data.state === 'confirm' ? 'warn' : ''
+  write('detail',data.detail || (data.state === 'idle' ? '摆好方块和盒子，开启预览进行首次识别。' : ''))
+  write('phase',data.phase)
+  write('folder',data.folder)
+  $('pathBox').hidden = !data.folder
+  const records = JSON.stringify(data.history)
+  if (records !== lastHistory) {
+    lastHistory = records
+    const list = $('history')
+    list.replaceChildren()
+    for (const entry of data.history || []) {
+      const row = document.createElement('li')
+      row.className = 'record'
+      const name = document.createElement('strong')
+      name.textContent = entry.name
+      const note = document.createElement('small')
+      note.textContent = entry.detail
+      row.append(name,note)
+      list.append(row)
+    }
+    if (!list.childElementCount) {
+      const li = document.createElement('li')
+      li.className = 'hint'
+      li.textContent = '暂无记录'
+      list.append(li)
+    }
+  }
+  if (reset) imageEpoch++
+  for (const name of imageNames) {
+    if (reset || !data.images?.[name] || name === 'selection' && newImage) clearImage(name)
+    if (data.images?.[name] && !urls.has(name)) image(name)
+  }
+  controls()
+  warn()
+}
+async function request(path,method,timeout,extra={}) {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(),timeout)
+  try {
+    const r = await fetch('/auto/'+path,{
+      method,headers:{...headers,...extra},cache:'no-store',signal:controller.signal
+    })
+    const data = await r.json()
+    if (!r.ok || data.error) throw Error(data.error || '请求未通过，请检查当前状态')
+    return data
+  } finally { clearTimeout(timer) }
+}
+async function poll() {
+  const id = ++serial
+  try {
+    render(await request('status','GET',2200),id)
+  } catch {
+    if (id >= lastApplied) {
+      lastApplied = id
+      connected = false
+      $('network').className = 'off'
+      write('network','连接中断')
+      imageEpoch++
+      imageNames.forEach(clearImage)
+      controls()
+      warn()
+    }
+  } finally {
+    setTimeout(poll,500)
+  }
+}
+async function send(action) {
+  const stop = action === 'stop'
+  if (!state?.can?.includes(action) || stopping || !stop && (!connected || busy)) return
+  if (stop) stopping = true
+  else busy = true
+  controls()
+  alertUser('')
+  const id = ++serial
+  try {
+    const data = await request(action,'POST',stop ? 2500 : 12000,{
+      'X-Session':state.session,'X-Revision':String(state.revision)
+    })
+    render(data,id)
+  } catch (error) {
+    if (id >= lastApplied || stop || !stopping) {
+      alertUser(stop ? '停止请求未确认。请立即查看现场终端及设备状态。' :
+        error.name === 'AbortError' ? '请求超时，请查看当前状态和现场终端。' : error.message)
+    }
+  } finally {
+    if (stop) stopping = false
+    else busy = false
+    controls()
+    warn()
+  }
+}
+for (const button of actions) button.onclick = () => send(button.dataset.action)
+window.addEventListener('pagehide',() => { imageEpoch++; imageNames.forEach(clearImage) })
+setInterval(() => {
+  if (!document.hidden) {
+    image('top')
+    image('wrist')
+  }
+},180)
+poll()
+</script>
+</body>
+</html>

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import select
 import sys
 import termios
@@ -10,7 +11,7 @@ import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol
 
 import cv2
 import numpy as np
@@ -39,6 +40,58 @@ if TYPE_CHECKING:
     from .plan import Planner, Route, Until
     from .policy import Driver
     from .task import Options
+
+
+class Panel(Protocol):
+    """只传递界面心跳、停止请求和进度，不能代替现场口令。"""
+
+    def check(self) -> None: ...
+    def notify(self, state: str, detail: str, phase: str) -> None: ...
+
+
+def _check(panel: Panel | None) -> None:
+    if panel is not None:
+        try:
+            panel.check()
+        except ValueError:
+            raise
+        except Exception as exc:
+            raise ValueError(f"面板状态异常，停止继续动作。{exc}") from exc
+
+
+def _notify(panel: Panel | None, state: str, detail: str, phase: str) -> None:
+    if panel is not None:
+        try:
+            panel.notify(state, detail, phase)
+        except Exception:
+            # 进度通知不能打断现场的保持与卸力流程。心跳和停止由 check 检查。
+            pass
+
+
+def _terminal_line() -> str:
+    # 直接读取规范模式终端的一行，避免文本缓冲区预取后续口令，绕过下次 tcflush。
+    line = os.read(sys.stdin.fileno(), 4096)
+    if not line:
+        raise EOFError("现场终端断开")
+    return line.decode(errors="replace") if line.endswith(b"\n") else "\n"
+
+
+def _confirm_start(word: str, panel: Panel | None) -> bool:
+    prompt = f"45 秒内输入 {word} 并回车，其余取消 > "
+    if panel is None:
+        start = time.monotonic()
+        return input(prompt).strip() == word and time.monotonic() - start <= 45
+    termios.tcflush(sys.stdin, termios.TCIFLUSH)
+    print(prompt, end="", flush=True)
+    _notify(panel, "confirm", f"核对标记图、空爪和路径清空后，在现场终端输入 {word}。", word)
+    deadline = time.monotonic() + 45
+    while (remaining := deadline - time.monotonic()) > 0:
+        _check(panel)
+        if select.select([sys.stdin], [], [], min(0.05, remaining))[0]:
+            entered = _terminal_line()
+            _check(panel)
+            return entered.strip() == word and time.monotonic() <= deadline
+    return False
 
 
 def snapshot(cameras: dict[str, OpenCVCamera]) -> View:
@@ -149,7 +202,11 @@ class Live:
         folder: Path,
         *,
         scripted: bool = False,
+        panel: Panel | None = None,
+        confirm_pick: bool = False,
     ) -> None:
+        self.panel = panel
+        self.confirm_pick = confirm_pick
         self.arm = arm
         self.planner = planner
         self.camera = camera
@@ -163,6 +220,7 @@ class Live:
         self.fast_scripted = scripted and planner.arm.speed_deg_s == PICK_SPEEDS[2.0][0]
         self.image_index = 0
         self.last_stamps: tuple[int, int] | None = None
+        self.refine_view: View | None = None
         self.first_height = planner.arm.forward(state, require_down=False)[:, 2].min()
         self.lifted = self.first_height > TABLE_Z + 6
 
@@ -177,6 +235,8 @@ class Live:
         if name == "prediction":
             return
         if name == "phase":
+            phase = str(values["phase"])
+            _notify(self.panel, "running", f"正在执行 {phase}", phase)
             print("  →", values["phase"], flush=True)
         elif name == "j6_contact":
             print(
@@ -187,6 +247,17 @@ class Live:
             )
         else:
             print(name, values, flush=True)
+        if self.panel is not None:
+            message = {
+                "S_refine": "正在纠偏至 S 点",
+                "takeover": "ACT 已接管抓取",
+                "handoff": "正在验抓",
+                "verified": "验抓通过，复核盒沿",
+                "release_authorized": "释放区检查通过",
+                "placed": "方块入盒复核通过",
+            }.get(name)
+            if message:
+                _notify(self.panel, "running", message, name)
         if name in ("S", "handoff", "release_authorized", "placed"):
             self.image_index += 1
             view = self.view()
@@ -200,6 +271,18 @@ class Live:
                         raise OSError("保存调试图失败")
 
             self.compute(save)
+            if name == "S":
+                self.refine_view = None
+                if self.confirm_pick:
+                    if not self._ask(
+                        "S 已收敛。请在运动范围外目视核对夹爪确实在方块正上方、下方净空。"
+                        "确认输入 PICK 并回车后由 ACT 下探夹取、验抓并入盒。不确定请回车停止。",
+                        "PICK",
+                    ):
+                        raise ValueError("未确认 S 对中，取消 ACT")
+                    # 等待口令时仍在采集反馈。重新检查双摄同步，再由 Task 复核 S 几何。
+                    self.view()
+                    _check(self.panel)
 
     def _monitor(self, phase: str, actual: np.ndarray, now: float) -> bool:
         turning = phase in ("ready", "open", "S", "home", "observe")
@@ -226,10 +309,13 @@ class Live:
             self.response.reset()
         elif phase not in ("pick", "B", "lower"):
             # 抓取和持物阶段由 Task 在本次动作前取双摄，其余阶段也不带着断流继续走。
-            self.view()
+            view = self.view()
+            if phase == "S_refine":
+                self.refine_view = view
         remaining = guard.MAX_FPS // FPS
         initial_opening = self.feedback.state[5]
         while remaining:
+            _check(self.panel)
             observing = self.response.wait is not None
             if observing:
                 self.view()
@@ -256,6 +342,7 @@ class Live:
                         self.arm.controller.state != "夹持保持" or abs(actual[5] - self.feedback.state[5]) > 2
                     ):
                         raise ValueError("搬运时失去夹持，停止运动")
+                    _check(self.panel)
                     self.arm.send_action(action_request(q.tolist()), obs, start, trace)
                 else:
                     trace.update(write_attempted=False, command_raw=self.arm.previous)
@@ -293,10 +380,12 @@ class Live:
     def _ask(self, prompt: str, word: str) -> bool:
         termios.tcflush(sys.stdin, termios.TCIFLUSH)
         print(prompt, flush=True)
+        _notify(self.panel, "running", prompt, word)
         while True:
             self.tick("holding", None)
             if select.select([sys.stdin], [], [], 0)[0]:
-                command = sys.stdin.readline()
+                command = _terminal_line() if self.panel is not None else sys.stdin.readline()
+                _check(self.panel)
                 if not command:
                     raise EOFError("现场终端断开")
                 if command.strip() == word:
@@ -309,8 +398,32 @@ class Live:
             "J6 与抬升反馈已通过，视觉证据不完整。仅在目视方块确实被夹稳时输入 HELD，按回车停止。", "HELD"
         )
 
+    def save_failed_refine(self) -> None:
+        # 只使用最近一次通过同步检查的副本。诊断写盘失败不得打断现场卸力。
+        view = self.refine_view
+        if view is None:
+            return
+
+        def save() -> None:
+            try:
+                for key, image, stamp in (("top", view.top, view.top_ns), ("wrist", view.wrist, view.wrist_ns)):
+                    path = self.folder / f"S_refine_failed-{key}-{stamp}.png"
+                    if not cv2.imwrite(str(path), cv2.cvtColor(image, cv2.COLOR_RGB2BGR)):
+                        raise OSError(f"写入失败 {path}")
+            except (cv2.error, OSError) as exc:
+                print(f"纠偏诊断图保存失败，{exc}", flush=True)
+
+        try:
+            self.worker.submit(save)
+        except RuntimeError as exc:
+            print(f"纠偏诊断图未提交，{exc}", flush=True)
+
     def finish(self) -> None:
-        self._ask("已停止发新动作，保持上力。请留在现场，托稳手臂并避开夹口后输入 RELEASE 卸力。", "RELEASE")
+        prompt = "已停止发新动作，保持上力。请留在现场，托稳手臂并避开夹口后输入 RELEASE 卸力。"
+        _notify(self.panel, "holding", prompt, "RELEASE")
+        # 进入终态后禁止面板取消读反馈或代替现场卸力。保留独立的现场终端。
+        self.panel = None
+        self._ask(prompt, "RELEASE")
 
 
 def execute(
@@ -328,8 +441,16 @@ def execute(
     policy_path: Path | None = None,
     *,
     turns: WristTurns | None = None,
+    panel: Panel | None = None,
 ) -> None:
     """到此已预览。再次检查关节、相机、目标和执行口令，之后才允许写入。"""
+    if panel is not None:
+        _check(panel)
+        if not options.refine_s or options.until not in ("hover", "place") or options.blocks != 1 or options.retries:
+            raise ValueError("自动抓取面板仅允许单块闭环悬停或单次完整取放")
+        if turns is not None and turns.offsets:
+            raise ValueError("从臂存在跨圈，面板不执行清圈")
+    options.check_driver(driver, planner)
     if not sys.stdin.isatty() or trial.setup.camera.intrinsics.source != "real":
         raise ValueError("需要现场交互终端及实机主摄标定")
     bus = follower.bus
@@ -339,17 +460,19 @@ def execute(
     requests = [action_request(q.tolist()) for path in route.paths for q in path.q]
     executor._check_sequence(bus, requests, raw, tracking=tracking)
     print("本次使用本机接触对照，未完成正式精度验收。核对预览和方块位置，空爪、净空、手已移开。")
+    if options.refined_grasp:
+        print("单块闭环到 S，收敛后增量 ACT 接管至 H。未收敛即停止，不补抓。")
     if options.until == "place":
-        print("本轮一次完成抓取、搬运、下降放块、撤离、回起点和入框复核。请确认白框和投放点正确。")
+        print("本轮一次完成抓取、搬运、下降放块、撤离、回起点和入框复核。请确认盒子和投放点正确。")
         print("视觉验抓通过后自动搬运。若提示 HELD，仅在目视夹稳后输入，随后继续投放。")
     else:
         print("本轮不投放。确认后复拍方块，白框仅用于排除框内块和检查净空。")
     print("六轴将上力。全程看护，可立即断电。Ctrl+C 中断并卸力，手臂和物体可能下落。")
     word = {"hover": "HOVER", "grasp": "GRASP", "place": "PLACE"}[options.until]
-    start = time.monotonic()
-    if input(f"45 秒内输入 {word} 并回车，其余取消 > ").strip() != word or time.monotonic() - start > 45:
+    if not _confirm_start(word, panel):
         print("已取消，未上力。")
         return
+    _notify(panel, "running", "已收到启动口令，正在复拍与检查起点，尚未上力。", "recheck")
     # 复拍在电机上力和运动日志之前，单独保留原始角点以排查定位波动。
     samples: list[list[list[float]] | None] = []
     report = {
@@ -371,6 +494,7 @@ def execute(
     finally:
         with (folder / "recheck.json").open("x", encoding="utf-8") as out:
             json.dump(report, out, ensure_ascii=False, indent=2, allow_nan=False)
+    _check(panel)
     with (
         record_result(folder),
         ThreadPoolExecutor(max_workers=1, thread_name_prefix="pick-plan") as worker,
@@ -387,7 +511,7 @@ def execute(
             setup_id=trial.setup.camera.intrinsics.calibration_id,
             j3_offset=planner.arm.offset,
         )
-        if turns is not None:
+        if panel is None and turns is not None:
             turns.recover(bus, raw, log)
         started = time.monotonic()
         current = guard._positions(bus, follower=True, torque=0, startup_log=log)
@@ -395,6 +519,7 @@ def execute(
             raise ValueError("预检后从臂被移动，请重新采样")
         guard.convert_action(bus, requests[0], current, startup=True)
         state = guard._units(bus, current)
+        _check(panel)
         guard._fresh(started)
         with guard._holding(bus, current, steps, trial=True, log=log) as hold:
             arm = executor.Executor(bus, hold, steps, "pick", log, tracking=tracking)
@@ -408,13 +533,18 @@ def execute(
                 rim_height,
                 folder,
                 scripted=driver.name == "scripted",
+                panel=panel,
+                confirm_pick=panel is not None and options.refined_grasp,
             )
             task = Task(station, planner, driver, options)
             try:
+                _check(panel)
                 task.run(scene, route)
             except (ValueError, RuntimeError, OSError) as exc:
                 log.event("task_error", detail=str(exc))
                 print(f"任务中止。{exc}", flush=True)
+                if options.refine_s:
+                    station.save_failed_refine()
                 station.finish()
                 raise
             else:
