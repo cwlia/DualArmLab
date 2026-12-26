@@ -12,9 +12,10 @@ import numpy as np
 from ..hover_trial import TABLE_Z
 from ..hover_vision import SIDE_MM
 from ..interface import FPS, action_request
-from .plan import MIN_GAP, PICK_Z, Path, Planner, Route, Until, _jaw
+from .plan import MIN_GAP, PICK_Z, Path, Planner, Route, Until, _jaw, check_drop_height
 from .policy import ACT, settle_offset
 from .scene import Scene, detect_rim, distance, match
+from .validation import ValidationScene
 from .verify import GripJudge, check_hold, visual_lift, wrist_consistent
 
 if TYPE_CHECKING:
@@ -73,7 +74,8 @@ class Counts:
 def retry_target(old: Scene, new: Scene, target: Cube) -> Cube:
     """允许原块被轻推。其它块不动，候选唯一，绝不重排后误抓邻块。"""
     old.check_rim(new)
-    match(old.inside, new.inside, 4)
+    if not isinstance(old, ValidationScene):
+        match(old.inside, new.inside, 4)
     options = [c for c in new.outside if distance(c, target) <= 20]
     if len(options) != 1:
         raise ValueError("补抓目标不唯一或已移动过远")
@@ -95,6 +97,7 @@ class Task:
         self.wrist_reference: np.ndarray | None = None
         self.misses = 0
         self.wrist_ns = 0
+        self.release_xy: np.ndarray | None = None
 
     def centre(self) -> np.ndarray:
         return self.planner.arm.forward(self.io.feedback.state).mean(axis=0)
@@ -124,11 +127,18 @@ class Task:
                 self.held = None
                 self.wrist_reference = None
             self.io.event("phase", phase=path.phase, frames=len(path.q))
+            guard_drop = isinstance(scene, ValidationScene) and path.phase == "lower"
+            if guard_drop:
+                check_drop_height(self.planner.arm.forward(self.io.feedback.state), scene)
             for q in path.q:
                 self._tick(path.phase, q)
+                if guard_drop:
+                    check_drop_height(self.planner.arm.forward(self.io.feedback.state), scene)
             # 保留最后的请求，等反馈稳定再转入下一阶段。
             for _ in range(FPS // 3):
                 self._tick(path.phase, path.end)
+                if guard_drop:
+                    check_drop_height(self.planner.arm.forward(self.io.feedback.state), scene)
             if path.phase in ("R", "open") and (
                 self.io.feedback.contact or abs(self.io.feedback.state[5] - self.planner.opening) > 2
             ):
@@ -160,14 +170,22 @@ class Task:
         reasons = []
         if edge < RIM_MARGIN_MM:
             reasons.append(f"距框边 {edge:.1f} mm，要求框内至少 {RIM_MARGIN_MM:g} mm")
-        if nearest is not None and nearest < OCCUPIED_GAP_MM:
+        if not isinstance(scene, ValidationScene) and nearest is not None and nearest < OCCUPIED_GAP_MM:
             reasons.append(f"距框内已有块中心 {nearest:.1f} mm，要求至少 {OCCUPIED_GAP_MM:g} mm")
         if not low <= height <= high:
             reasons.append(f"高于框沿 {height:.1f} mm，允许 {low:g}–{high:g} mm")
+        if isinstance(scene, ValidationScene):
+            if not scene.safe_slot(actual, release=True):
+                reasons.append("实测落点缺少可信空位或距框边过近")
+            try:
+                check_drop_height(self.planner.arm.forward(self.io.feedback.state), scene)
+            except ValueError as exc:
+                reasons.append(str(exc))
         if reasons:
             detail = "、".join(reasons)
             self.io.event("release_blocked", **metrics, detail=detail)
             raise ValueError(f"未进入释放区，{detail}，保持夹持")
+        self.release_xy = actual[:2].copy()
         self.io.event("release_authorized", **metrics)
 
     def _request(self, q: np.ndarray, scene: Scene, target: Cube) -> np.ndarray:
@@ -323,6 +341,10 @@ class Task:
             fresh = self.io.scan(self.options.until)
             if self.options.until != "place":
                 scene, fresh = scene.share_obstacle(fresh)
+            if isinstance(scene, ValidationScene):
+                if not isinstance(fresh, ValidationScene):
+                    raise ValueError("补抓场景模式不符")
+                fresh = fresh.remember(scene)
             locked = retry_target(scene, fresh, route.target)
             self.counts.retries += 1
             scene, route = self._replan(fresh, locked)
@@ -383,6 +405,10 @@ class Task:
 
     def run(self, scene: Scene, first: Route) -> Counts:
         route = first
+        if isinstance(scene, ValidationScene) and (
+            self.driver.name != "scripted" or self.options.until != "place"
+        ):
+            raise ValueError("验证场景仅限脚本装盒")
         if self.options.blocks > len(scene.outside):
             raise ValueError("要求数量大于已确认的框外方块数")
         for index in range(self.options.blocks):
@@ -395,19 +421,47 @@ class Task:
             if scene.rim is None or route.slot is None or self.held is None:
                 raise ValueError("没有持物或框位信息，禁止启动搬运")
             view = self.io.view()
-            rim = self.io.compute(
-                partial(
-                    detect_rim, self.io.camera, view.top[:, :, ::-1], scene.rim.height_mm, scene.rim.pixels
+            if isinstance(scene, ValidationScene):
+                from .validation_rim import detect
+
+                rim = self.io.compute(
+                    partial(detect, self.io.camera, view.top[:, :, ::-1], scene.rim.height_mm, scene.rim)
                 )
-            )
+            else:
+                rim = self.io.compute(
+                    partial(
+                        detect_rim,
+                        self.io.camera,
+                        view.top[:, :, ::-1],
+                        scene.rim.height_mm,
+                        scene.rim.pixels,
+                    )
+                )
             if rim is None:
-                raise ValueError("H 位无法复核白框，保持夹持")
+                raise ValueError("H 位无法复核盒口，保持夹持")
             scene.rim.check(rim)
+            if isinstance(scene, ValidationScene):
+                from .free_area import measure
+
+                area = self.io.compute(partial(measure, self.io.camera, [view.top[:, :, ::-1]], [rim]))
+                scene = replace(scene, extra_rims=scene.rims, areas=(area, *scene.areas))
+            self.release_xy = None
             self._place(replace(scene, rim=rim), route)
             for _ in range(FPS):
                 self._tick("observe", self.command)
             fresh = self.io.scan(self.options.until)
-            block = scene.after_place(fresh, route.target)
+            if isinstance(scene, ValidationScene):
+                if not isinstance(fresh, ValidationScene) or self.release_xy is None:
+                    raise ValueError("缺少验证复拍或释放位置")
+                fresh, block = scene.after_release(fresh, route.target, self.release_xy)
+                if block is None:
+                    self.io.event(
+                        "placement_unverified", number=index + 1, release_xy_mm=self.release_xy.tolist()
+                    )
+                    scene = fresh
+                    continue
+            else:
+                block = scene.after_place(fresh, route.target)
             self.counts.placed += 1
             self.io.event("placed", number=self.counts.placed, cube_mm=block.top_mm.tolist())
             scene = fresh

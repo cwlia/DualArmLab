@@ -71,12 +71,23 @@ def summarize(path: Path) -> dict:
                     "release_blocked",
                     "release_authorized",
                     "placed",
+                    "placement_unverified",
                 ):
                     current["last_stage"] = event
                     current[event] = row
     complete = bool(
         config and counts and stop.get("dropped") == 0 and stop.get("reason") == "正常退出" and not failure
     )
+    verification = {}
+    if config.get("validation"):
+        unverified = sum("placement_unverified" in r for r in records)
+        confirmed = counts.get("placed", 0)
+        total = confirmed + unverified
+        verification = {
+            "unverified": unverified,
+            "reviewed_releases": total,
+            "confirmed_fraction": confirmed / total if total else None,
+        }
     return {
         "allowed_for_motion": False,
         "log": path.name,
@@ -84,6 +95,7 @@ def summarize(path: Path) -> dict:
         **wrist,
         "counts": counts,
         "records": records,
+        **verification,
         "operator_confirmations": sum(r.get("verified", {}).get("source") == "operator_j6" for r in records),
         "prediction_age_p95_ms": float(np.percentile(ages, 95)) if ages else None,
         "session_completed": complete,

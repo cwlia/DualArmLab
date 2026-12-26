@@ -172,6 +172,9 @@ def test_scan_rejects_invalid_frames_immediately(monkeypatch: pytest.MonkeyPatch
     "case",
     [
         "place",
+        "validation",
+        "validation_shift",
+        "validation_missing",
         "cancel",
         "drift",
         "jam",
@@ -192,8 +195,9 @@ def test_live_registers(case: str, memory_bus, monkeypatch: pytest.MonkeyPatch, 
     pytest.importorskip("placo")
     follower, registers, _, _ = memory_bus
     bus = follower.bus
-    speed = 2.0 if case in ("operator", "place", "low_current") else 1.5
+    speed = 2.0 if case in ("operator", "place", "low_current", "validation") else 1.5
     demo = Demo(1, speed=speed)
+    demo.validating = case in ("validation", "validation_shift", "validation_missing")
     if case in ("operator", "declined"):
         demo.scenario = "occluded"
     demo.camera = replace(demo.camera, intrinsics=replace(demo.camera.intrinsics, source="real"))
@@ -220,9 +224,12 @@ def test_live_registers(case: str, memory_bus, monkeypatch: pytest.MonkeyPatch, 
     monkeypatch.setattr(live.Live, "compute", lambda self, job: job())
 
     # 走真实口令后的复拍逻辑。框角相差超过 5 mm 并且中途漏一帧。
-    def fresh_frames(cameras: dict) -> list[np.ndarray]:
+    def fresh_frames(cameras: dict, *, timeout: float = 2) -> list[np.ndarray]:
+        assert timeout == (3 if demo.validating else 2)
         frames = [demo.view().top] * 6
-        if case == "rim_jitter":
+        if case == "validation_missing":
+            frames[3] = np.full_like(frames[0], 165)
+        if case in ("rim_jitter", "validation_shift"):
             return [render(camera, demo.blocks, demo.box + [0, 10])] * 6
         if until != "place":
             frames[0] = render(camera, demo.blocks, demo.box + [0, 10])
@@ -315,9 +322,14 @@ def test_live_registers(case: str, memory_bus, monkeypatch: pytest.MonkeyPatch, 
         "unplug": "缺帧",
         "declined": "视觉证据不足",
         "rim_jitter": "投放框定位不一致",
+        "validation_shift": "投放框定位不一致",
+        "validation_missing": "5/6",
         "rim_too_close": "张爪空间不足",
     }
-    if case in failure:
+    if case == "validation_missing":
+        with pytest.raises(live.validation.RimRepreviewError, match="5/6"):
+            run()
+    elif case in failure:
         with pytest.raises((ValueError, RuntimeError), match=failure[case]):
             run()
     else:
@@ -325,7 +337,7 @@ def test_live_registers(case: str, memory_bus, monkeypatch: pytest.MonkeyPatch, 
     assert confirm.call_count == int(case in ("operator", "declined"))
     if case in ("cancel", "rim_jitter"):
         reset.assert_not_called()
-    if case in ("drift", "cancel", "rim_jitter", "rim_too_close"):
+    if case in ("drift", "cancel", "rim_jitter", "rim_too_close", "validation_shift", "validation_missing"):
         bus.enable_torque.assert_not_called()
         bus.sync_write.assert_not_called()
         finished.assert_not_called()
@@ -362,7 +374,11 @@ def test_live_registers(case: str, memory_bus, monkeypatch: pytest.MonkeyPatch, 
         assert "wrist_turn_reset" not in report
     assert not report["allowed_for_motion"]
     assert report["session_completed"] == (case not in failure)
-    placed = case in ("place", "operator", "low_current")
+    placed = case in ("place", "operator", "low_current", "validation")
+    if demo.validating:
+        assert report["config"]["validation"] and report["unverified"] == 0
+    else:
+        assert "validation" not in report["config"] and "unverified" not in report
     assert report["counts"]["placed"] == int(placed)
     assert report["counts"]["grasps"] == int(placed or case == "grasp")
     assert report["operator_confirmations"] == int(case == "operator")
