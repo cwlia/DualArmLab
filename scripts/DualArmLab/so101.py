@@ -50,6 +50,7 @@ import argparse
 import os
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -337,7 +338,9 @@ def _handeye(args: argparse.Namespace) -> None:
         raise SystemExit(result.returncode)
 
 
-def main(argv: list[str] | None = None, *, video_id: str | None = None) -> Path | None:
+def main(
+    argv: list[str] | None = None, *, video_id: str | None = None, video_ready: Callable[[], bool] | None = None
+) -> Path | None:
     """先解析参数，再按命令加载依赖。"""
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -470,7 +473,7 @@ def main(argv: list[str] | None = None, *, video_id: str | None = None) -> Path 
                 from . import devices
             else:
                 import devices
-            devices.run(args, video_id=video_id)
+            devices.run(args, video_id=video_id, video_ready=video_ready)
     except KeyboardInterrupt:
         if args.action in ("fk-check", "wrist-capture", "pick"):
             parser.exit(130, f"{args.action} 已中止。已保存的样本可离线复核。\n")

@@ -11,13 +11,15 @@ from __future__ import annotations
 
 import argparse
 import csv
+import fcntl
 import multiprocessing as mp
 import re
 import signal
+import struct
 import sys
 import time
 from collections import deque
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from datetime import datetime
@@ -40,9 +42,11 @@ if TYPE_CHECKING or _av_available:
 if TYPE_CHECKING or __package__:
     from .calibration.cameras import local_camera_paths
     from .interface import SO101_CONFIG
+    from .manual_collect import MIN_FPS
 else:
     from calibration.cameras import local_camera_paths
     from interface import SO101_CONFIG
+    from manual_collect import MIN_FPS
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -126,36 +130,81 @@ def video_writer(
                 output.mux(packet)
 
 
-def preview_window(*, recording: bool) -> Callable[[dict[str, np.ndarray], float], None]:
-    """预览不写入视频。关闭窗口只隐藏画面，停止键始终在终端。"""
-    import tkinter as tk
+# Linux videodev2.h 和 v4l2-controls.h，struct v4l2_control { __u32 id; __s32 value; }。
+_VIDIOC_G_CTRL = 0xC008561B
+_VIDIOC_S_CTRL = 0xC008561C
+_EXPOSURE_AUTO_PRIORITY = 0x009A0903
 
-    from PIL import Image, ImageTk
 
-    root = tk.Tk()
-    mode = "录像" if recording else "测速"
-    root.title(f"DualArmLab  |  {mode}  ·  请在终端操作，Ctrl+C 停止")
-    root.configure(bg="#101b2e")
-    root.protocol("WM_DELETE_WINDOW", root.withdraw)
-    tiles = {}
-    photos = {}
-    for i, (key, label) in enumerate(VIEWS.items()):
-        tk.Label(root, text=label, bg="#101b2e", fg="white", font=("", 14)).grid(row=0, column=i, pady=6)
-        tiles[key] = tk.Label(root, bg="#101b2e")
-        tiles[key].grid(row=1, column=i, padx=4, pady=4)
+def _dynamic_rate(fd: int, value: int | None = None) -> int:
+    """仅设置自动曝光能否降低帧率，不修改曝光时间、增益或亮度。"""
+    buf = bytearray(struct.pack("=Ii", _EXPOSURE_AUTO_PRIORITY, value or 0))
+    if value is not None:
+        fcntl.ioctl(fd, _VIDIOC_S_CTRL, buf)
+    fcntl.ioctl(fd, _VIDIOC_G_CTRL, buf)
+    return struct.unpack("=Ii", buf)[1]
 
-    def refresh(images: dict[str, np.ndarray], seconds: float) -> None:
-        root.title(f"DualArmLab  |  {mode} {seconds:.1f} 秒  ·  回到终端操作，Ctrl+C 停止")
-        if root.state() != "withdrawn":
-            for key, image in images.items():
-                tile = tiles[key]
-                photos[key] = ImageTk.PhotoImage(
-                    Image.fromarray(image).resize((480, 360), Image.Resampling.BILINEAR)
-                )
-                tile.configure(image=photos[key])
-        root.update()
 
-    return refresh
+@contextmanager
+def wrist_frame_rate(index: int) -> Iterator[Callable[[], None]]:
+    """启动视频流前设置，打开双摄后复核。用同一描述符恢复，避免热拔插后写到别的设备。"""
+    with ExitStack() as stack:
+        try:
+            device = stack.enter_context(Path(f"/dev/video{index}").open("r+b", buffering=0))
+            fd = device.fileno()
+            original = _dynamic_rate(fd)
+        except OSError as exc:
+            print(f"腕摄动态帧率不可用，沿用原设置。请观察预览帧率。{exc}", flush=True)
+            yield lambda: None
+            return
+
+        def verify() -> None:
+            try:
+                if _dynamic_rate(fd) == 0 or _dynamic_rate(fd, 0) == 0:
+                    print("腕摄动态降帧开关已关闭，实际帧率以预览为准。", flush=True)
+                else:
+                    print("腕摄动态帧率设置未生效，请观察预览帧率。", flush=True)
+            except OSError as exc:
+                print(f"腕摄动态帧率回读失败。{exc}", flush=True)
+
+        try:
+            if original == 1:
+                try:
+                    _dynamic_rate(fd, 0)
+                except OSError as exc:
+                    print(f"腕摄动态帧率预设失败，打开后再检查。{exc}", flush=True)
+            yield verify
+        finally:
+            if original == 1:
+                try:
+                    if _dynamic_rate(fd, original) != original:
+                        print("腕摄动态帧率未恢复，请复核相机设置。", file=sys.stderr, flush=True)
+                except OSError as exc:
+                    print(f"腕摄动态帧率恢复失败。{exc}", file=sys.stderr, flush=True)
+
+
+def _preview_rate(timestamps: deque[float], now: float) -> float | None:
+    """按最近两秒实际接收的新帧估计，未积累一秒数据时等待。"""
+    if len(timestamps) < 2 or now - timestamps[0] < 0.99:
+        return None
+    end = max(timestamps[-1], now - 1 / MIN_FPS)
+    return (len(timestamps) - 1) / (end - timestamps[0])
+
+
+def _rate_text(rate: float | None) -> str:
+    if rate is None:
+        return "测速中"
+    warning = f"  ·  低于 {MIN_FPS:g}，请检查补光" if rate < MIN_FPS else ""
+    return f"{rate:.2f} FPS{warning}"
+
+
+def preview_window(*, recording: bool):
+    if __package__:
+        from .wrist_preview import WristPreview
+    else:
+        from wrist_preview import WristPreview
+
+    return WristPreview(recording, MIN_FPS, _rate_text)
 
 
 def record(
@@ -169,7 +218,39 @@ def record(
     seconds: int | None = None,
 ) -> None:
     """两路共用单调时钟，以接收时间计时，丢帧不加速或缩短另一条轨道。"""
-    show = preview_window(recording=not measure_only) if preview else None
+    if not preview:
+        return _record(cameras, folder, stop, heartbeat, None, measure_only, seconds)
+
+    # Tk 留在主线程。录像不等待绘制，缓冲只保留一份最新的帧引用，不改写原始数组。
+    show = preview_window(recording=not measure_only)
+    latest = deque(maxlen=1)
+    try:
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="dual-record") as pool:
+            worker = pool.submit(_record, cameras, folder, stop, heartbeat, latest, measure_only, seconds)
+            try:
+                while not worker.done() or latest:
+                    if latest:
+                        images, elapsed, rates, stamps = latest.popleft()
+                        show(images, elapsed, rates, stamps=stamps)
+                    show.pump()
+                    wait([worker], timeout=0.01)
+                worker.result()
+            finally:
+                if not worker.done():
+                    stop.set()
+    finally:
+        show.close()
+
+
+def _record(
+    cameras: dict[str, OpenCVCamera],
+    folder: Path,
+    stop: Event,
+    heartbeat: Synchronized,
+    latest: deque | None,
+    measure_only: bool,
+    seconds: int | None,
+) -> None:
     parent = mp.parent_process()
     with ExitStack() as stack:
         timing = stack.enter_context((folder / "时间戳.csv").open("x", encoding="utf-8-sig", newline=""))
@@ -191,8 +272,10 @@ def record(
         last = dict.fromkeys(cameras, start)
         counts = dict.fromkeys(cameras, 0)
         completed = last.copy()
+        recent: dict[str, deque[float]] = {key: deque() for key in cameras}
         images = {}
         next_preview = start
+        announced = False
         while not stop.is_set() and (parent is None or parent.is_alive()):
             if seconds is not None and time.perf_counter() - start >= seconds:
                 break
@@ -228,15 +311,26 @@ def record(
                         round(stamp * 1e9),
                     ]
                 )
+                if latest is not None or not announced:
+                    stamps = recent[key]
+                    stamps.append(stamp)
+                    while stamps[0] < stamp - 2.0:
+                        stamps.popleft()
                 counts[key] += 1
                 last[key], images[key] = stamp, frame
             # 等两个编码器都写出首个完整视频分片，不能把空的 MP4 文件头当成就绪。
             if all(counts[key] - len(pending[key]) > cam.fps for key, cam in cameras.items()):
-                heartbeat.value = min(completed.values())
                 now = time.perf_counter()
-                if show and now >= next_preview:
-                    show(images, now - start)
-                    next_preview = now + 0.08
+                if not announced:
+                    # 在父进程出现遥操确认提示前只打印一次，避免打断交互终端。
+                    rates = (f"{VIEWS[k]} {_rate_text(_preview_rate(v, now))}" for k, v in recent.items())
+                    print("启动实测  " + "  /  ".join(rates), flush=True)
+                    announced = True
+                heartbeat.value = min(completed.values())
+                if latest is not None and now >= next_preview:
+                    rates = {k: _preview_rate(v, now) for k, v in recent.items()}
+                    latest.append((images.copy(), now - start, rates, last.copy()))
+                    next_preview = now + 1 / 30
             stop.wait(0.002)
         for key, queue in pending.items():
             for stamp, future in queue:
@@ -271,7 +365,9 @@ def camera_process(folder: Path, stop: Event, heartbeat: Synchronized, args: arg
     # Ctrl+C 由主进程处理，等遥操清理完毕再封装两份视频。
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     try:
-        with open_cameras(camera_specs(CONFIG)) as cameras:
+        specs = camera_specs(CONFIG)
+        with wrist_frame_rate(int(specs["wrist"].index_or_path)) as verify, open_cameras(specs) as cameras:
+            verify()
             if not stop.is_set():
                 record(
                     cameras,
@@ -311,6 +407,15 @@ def confirm_teleop(healthy: Callable[[], bool], launch: Callable[[], None], *, p
     return True
 
 
+class GuardStop(SystemExit):
+    """双摄已正常结束的 J2 保护停机。仅 collect 可补登记，退出码仍为失败。"""
+
+    def __init__(self, folder: Path, reason: str) -> None:
+        super().__init__(1)
+        self.folder = folder
+        self.reason = reason
+
+
 def run(args: argparse.Namespace) -> Path | None:
     if args.teleop:
         if not sys.stdin.isatty():
@@ -318,9 +423,12 @@ def run(args: argparse.Namespace) -> Path | None:
         import termios
 
         if TYPE_CHECKING or __package__:
-            from . import so101
+            from . import devices, so101
         else:
+            import devices
             import so101
+
+        devices.check_capture_buses()
 
     folder = Path.home() / "dualarmlab-videos" / datetime.now().strftime("%Y-%m-%d_%H-%M-%S_%f")
     folder.mkdir(parents=True, exist_ok=False)
@@ -337,6 +445,7 @@ def run(args: argparse.Namespace) -> Path | None:
         )
 
     confirmed = False
+    guard_reason = None
     worker.start()
     try:
         while worker.is_alive() and not heartbeat.value:
@@ -351,7 +460,20 @@ def run(args: argparse.Namespace) -> Path | None:
         if args.teleop:
 
             def launch() -> None:
-                so101.main(["teleoperate"], video_id=folder.name)
+                nonlocal guard_reason
+                try:
+                    so101.main(["teleoperate"], video_id=folder.name, video_ready=healthy)
+                except SystemExit as exc:
+                    # so101.main 通过 parser.exit(1) 报告遥操错误，保留原始原因交给日志复核。
+                    cause = exc.__context__
+                    if not (
+                        exc.code == 1
+                        and type(cause) is ValueError
+                        and str(cause).startswith("J2 目标 ")
+                        and healthy()
+                    ):
+                        raise
+                    guard_reason = f"ValueError {cause}"
 
             confirmed = confirm_teleop(healthy, launch, preview=not args.no_preview)
         else:
@@ -361,15 +483,18 @@ def run(args: argparse.Namespace) -> Path | None:
     finally:
         stop.set()
         worker.join(10)
-        if worker.is_alive():
+        forced = worker.is_alive()
+        if forced:
             worker.terminate()
             worker.join()
-        if worker.exitcode == 0:
+        if worker.exitcode == 0 and not forced:
             print(f"双摄进程已结束。目录  {folder}")
         else:
             print(f"录像异常，请核对目录中的文件  {folder}", file=sys.stderr)
-    if worker.exitcode != 0:
+    if worker.exitcode != 0 or forced:
         raise SystemExit(1)
+    if guard_reason:
+        raise GuardStop(folder, guard_reason)
     if TYPE_CHECKING or __package__:
         from .video_stats import report
     else:

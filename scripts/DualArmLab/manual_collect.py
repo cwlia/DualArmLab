@@ -15,6 +15,7 @@
   check     查看仓库配置、依赖与设备路径（不打开设备）
   collect   引导完成单条遥操录制并保存原始对齐记录与质检
   ingest    对已有 video --teleop 目录做离线整理（不访问设备）
+  grasp     自动截取黑块抓取 S–H，导出待复核片段和同步报告
   annotate  回看录像标注 S/G/L/[H]/B/R/E 阶段帧，可重复编辑
   suggest   根据运动日志推断阶段帧候选并生成复核拼图（须人工确认）
   report    查看批次内各试次的质检结果
@@ -47,8 +48,10 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING or __package__:
+    from . import joint_ranges
     from .interface import AXES, FPS, IMAGE_SHAPE, PICK_TASK, ROBOT_TYPE, VIEWS, dataset_info
 else:
+    import joint_ranges
     from interface import AXES, FPS, IMAGE_SHAPE, PICK_TASK, ROBOT_TYPE, VIEWS, dataset_info
 
 # ── 协议常量（《人工数采协议 v3.0》/ 仓库配置） ──────────────────────────────
@@ -284,15 +287,69 @@ def load_timestamps(folder: Path) -> dict[str, list[int]]:
     return views
 
 
+def _interrupted_tail(frames: list[dict[str, Any]], stop: dict[str, Any]) -> bool:
+    """仅认可确认卸力、无报警且在写入前被 Ctrl+C 截断的最后一个控制周期。"""
+    if len(frames) < 2:
+        return False
+    last = frames[-1]
+    zero_status = {f"J{n}": 0 for n in range(1, 7)}
+    # Executor.cycle 在 finally 记录周期。Ctrl+C 可在首次主臂读数落入 trace 之前
+    # 触发，此时只允许初始化字段和 MotionLog 写入的完整元数据，不能包含后续操作。
+    metadata = {"time", "elapsed_ms", "event", "seq", "dt_ms", "write_ok", "phase", "action_source"}
+    raw = last.get("leader_raw")
+    metadata_only = (
+        last.keys() == metadata
+        and isinstance(last["time"], str)
+        and bool(last["time"])
+        and type(last["elapsed_ms"]) in (int, float)
+        and 0 <= last["elapsed_ms"] < math.inf
+        and type(last["dt_ms"]) in (int, float)
+        and 0 < last["dt_ms"] < math.inf
+    )
+    leader_only = (
+        isinstance(raw, dict)
+        and raw.keys() == zero_status.keys()
+        and all(type(value) is int for value in raw.values())
+        and last.keys() <= metadata | {"leader_raw"}
+    )
+    before_follower = (
+        last.get("phase") == "following"
+        and last.get("action_source") == "teleoperate"
+        and (metadata_only or leader_only)
+    )
+    return (
+        stop.get("reason") == "KeyboardInterrupt"
+        and stop.get("torque_release_verified") is True
+        and stop.get("dropped") == 0
+        and stop.get("frames") == len(frames)
+        and last.get("write_ok") is False
+        and last.get("write_attempted", False) is False
+        and not {"t_write_ns", "write_ms", "action_sent"}.intersection(last)
+        and all(
+            frame.get("seq") == seq
+            and (frame.get("status") == zero_status or (frame is last and before_follower))
+            and frame.get("j6_status", 0) == 0
+            for seq, frame in enumerate(frames, 1)
+        )
+        and all(frame.get("write_ok") is True and type(frame.get("t_obs_ns")) is int for frame in frames[:-1])
+        and (
+            "t_obs_ns" not in last
+            or (type(last["t_obs_ns"]) is int and last["t_obs_ns"] > frames[-2]["t_obs_ns"])
+        )
+    )
+
+
 def load_motion_log(path: Path, *, video_id: str | None = None) -> dict[str, Any]:
     """读取 teleop 运动 JSONL，保留 frame 记录与写日志诊断。"""
     if not path.is_file():
         raise ValueError(f"找不到运动日志 {path}")
     frames: list[dict[str, Any]] = []
-    dropped = 0
-    stop_reason: str | None = None
+    stop: dict[str, Any] | None = None
+    previous_event = None
+    stop_after_frame = False
+    ignored_tail_seq = None
+    follower_ranges = None
     header: dict[str, Any] | None = None
-    invalid = 0
     with path.open(encoding="utf-8") as stream:
         for line_no, line in enumerate(stream, 1):
             text = line.strip()
@@ -304,6 +361,8 @@ def load_motion_log(path: Path, *, video_id: str | None = None) -> dict[str, Any
                 raise ValueError(f"运动日志第 {line_no} 行不是有效 JSON：{exc}") from exc
             if not isinstance(row, dict):
                 raise ValueError(f"运动日志第 {line_no} 行应为 JSON 对象")
+            if stop is not None:
+                raise ValueError("运动日志 stop 后仍有记录，请检查是否拼接了多次试次")
             event = row.get("event")
             if event == "start":
                 if header is not None or frames or row.get("source") != "teleop":
@@ -311,17 +370,28 @@ def load_motion_log(path: Path, *, video_id: str | None = None) -> dict[str, Any
                 header = row
                 if video_id and row.get("video_id") and row["video_id"] != video_id:
                     raise ValueError("运动日志的 video_id 与录像目录不一致，请核对同次原片")
+            elif event == "alignment" and "follower_ranges" in row:
+                bounds = row["follower_ranges"]
+                if header is None or frames or follower_ranges is not None:
+                    raise ValueError("从臂标定范围只能在日志启动后、首帧之前记录一次")
+                joint_ranges.validate_snapshot(bounds)
+                follower_ranges = bounds
             elif event == "stop":
-                dropped = int(row.get("dropped") or 0)
-                stop_reason = row.get("reason")
+                stop = row
+                stop_after_frame = previous_event == "frame"
+                if stop_after_frame and _interrupted_tail(frames, stop):
+                    ignored_tail_seq = frames.pop()["seq"]
             elif event == "frame":
-                stamp = row.get("t_obs_ns")
-                if type(stamp) is not int:
-                    invalid += 1
-                    continue
                 frames.append(row)
+            previous_event = event
     if header is None:
         raise ValueError("运动日志缺少 teleop 的 start 记录，请使用原始 JSONL")
+    stop = stop or {}
+    sequence_error = any(frame.get("seq", seq) != seq for seq, frame in enumerate(frames, 1)) or (
+        "frames" in stop and stop["frames"] != len(frames) + int(ignored_tail_seq is not None)
+    )
+    invalid = sum(type(frame.get("t_obs_ns")) is not int for frame in frames)
+    frames = [frame for frame in frames if type(frame.get("t_obs_ns")) is int]
     if not frames:
         raise ValueError("运动日志没有含 t_obs_ns 的 frame 记录（旧版相对时间日志不能配对）")
     for prev, cur in pairwise(frames):
@@ -329,9 +399,16 @@ def load_motion_log(path: Path, *, video_id: str | None = None) -> dict[str, Any
             raise ValueError("运动日志 t_obs_ns 乱序或重复")
     return {
         "frames": frames,
-        "dropped": dropped,
-        "stop_reason": stop_reason,
+        "dropped": int(stop.get("dropped") or 0),
+        "stop_reason": stop.get("reason"),
+        "stop_after_frame": stop_after_frame,
+        "stop_frames": stop.get("frames"),
+        "stop_dropped": stop.get("dropped"),
+        "release_verified": stop.get("torque_release_verified"),
+        "sequence_error": sequence_error,
+        "ignored_tail_seq": ignored_tail_seq,
         "video_id": header.get("video_id"),
+        "follower_ranges": follower_ranges,
         "invalid": invalid,
         "path": str(path),
     }
@@ -384,8 +461,62 @@ class AlignedRow:
     wrist_repeat: bool
 
 
-def align_session(views: dict[str, list[int]], motion: dict[str, Any], fps: int = FPS) -> list[AlignedRow]:
-    """按协议 §4.4：30 Hz 时间窗取首个控制周期，双摄各取不晚于 t_obs 的最新帧。"""
+def _sync_indices(
+    times: list[int], views: dict[str, list[int]], start: int, fps: int
+) -> list[int | None]:
+    """每窗一个真实控制周期。全局比较路径，避免贪心用掉下一窗唯一能用的画面。"""
+    top, wrist = views["top"], views["wrist"]
+    period = NS / fps
+    # 代价按字典序排列。超过同步线的窗数、复用次数、时差和控制周期抖动。
+    costs = {-1: (0, 0, 0)}
+    previous = {-1: (-1, -1)}
+    links = []
+    begin = start
+    while begin < len(times):
+        end = bisect_left(times, times[start] + round((len(links) + 1) * NS / fps), lo=begin)
+        choices = range(begin, end) if links else range(start, start + 1)
+        parents = {}
+        current = {}
+        pairs = {}
+        # 空窗保留，不能通过复制状态或压缩时间填平。
+        for pos in choices or [-1]:
+            if pos == -1:
+                parent = min(costs, key=costs.__getitem__)
+                parents[pos], current[pos], pairs[pos] = parent, costs[parent], (-1, -1)
+                continue
+            stamp = times[pos]
+            a, b = bisect_right(top, stamp) - 1, bisect_right(wrist, stamp) - 1
+            pairs[pos] = (a, b)
+            age = stamp - min(top[a], wrist[b])
+            skew = abs(top[a] - wrist[b])
+            options = {}
+            for prev, (stale, repeats, delay) in costs.items():
+                pa, pb = previous[prev]
+                jitter = abs(stamp - times[prev] - period) if prev >= 0 else 0
+                options[prev] = (
+                    stale + int(age > MAX_SYNC_MS * 1e6),
+                    repeats + (a == pa) + (b == pb),
+                    delay + age + skew + round(jitter),
+                )
+            parent = min(options, key=options.__getitem__)
+            parents[pos], current[pos] = parent, options[parent]
+        costs, previous = current, pairs
+        links.append(parents)
+        begin = end
+    result = []
+    pos = min(costs, key=costs.__getitem__)
+    for parents in reversed(links):
+        result.append(pos if pos >= 0 else None)
+        pos = parents[pos]
+    return result[::-1]
+
+
+def align_session(
+    views: dict[str, list[int]], motion: dict[str, Any], fps: int = FPS, *, legacy: bool = False
+) -> list[AlignedRow]:
+    """按固定时间窗选取完整周期，双摄均取不晚于该周期 t_obs 的最新帧。"""
+    if not 0 < fps <= NS:
+        raise ValueError("对齐频率无效")
     top, wrist = views["top"], views["wrist"]
     frames = motion["frames"]
     times = [frame["t_obs_ns"] for frame in frames]
@@ -393,6 +524,7 @@ def align_session(views: dict[str, list[int]], motion: dict[str, Any], fps: int 
     if first == len(times) or times[first] > min(top[-1], wrist[-1]):
         raise ValueError("双摄录像与控制日志时段没有重叠，无法对齐")
     # 规范 §4.4 以两路画面都已可用时的首个控制周期为起点。
+    selected = None if legacy else _sync_indices(times, views, first, fps)
     t0, t_end = times[first], times[-1]
     rows: list[AlignedRow] = []
     prev_top = prev_wrist = None
@@ -402,9 +534,8 @@ def align_session(views: dict[str, list[int]], motion: dict[str, Any], fps: int 
         if t_window > t_end:
             break
         t_next = t0 + int(round((index + 1) * NS / fps))
-        pos = bisect_left(times, t_window)
-        rec = frames[pos] if pos < len(frames) and times[pos] < t_next else None
-        if rec is None:
+        pos = bisect_left(times, t_window) if selected is None else selected[index]
+        if pos is None or pos >= len(frames) or times[pos] >= t_next:
             rows.append(
                 AlignedRow(
                     frame_index=index,
@@ -429,6 +560,7 @@ def align_session(views: dict[str, list[int]], motion: dict[str, Any], fps: int 
             )
             index += 1
             continue
+        rec = frames[pos]
         t_obs = times[pos]
         top_idx = bisect_right(top, t_obs) - 1
         wrist_idx = bisect_right(wrist, t_obs) - 1
@@ -471,10 +603,10 @@ def align_session(views: dict[str, list[int]], motion: dict[str, Any], fps: int 
     return rows
 
 
-def compute_episode(video_dir: Path, motion_log: Path) -> dict[str, Any]:
+def compute_episode(video_dir: Path, motion_log: Path, *, legacy: bool = False) -> dict[str, Any]:
     views = load_timestamps(video_dir)
     motion = load_motion_log(motion_log, video_id=video_dir.name)
-    rows = align_session(views, motion)
+    rows = align_session(views, motion, legacy=legacy)
     return {"views": views, "motion": motion, "rows": rows}
 
 
@@ -588,31 +720,48 @@ def qc_episode(
     motion: dict[str, Any],
     rows: list[AlignedRow],
     stages: dict[str, int | None] | None = None,
+    *,
+    view_scope: str = "跟随段",
 ) -> dict[str, Any]:
     hard: list[dict[str, str]] = []
     warnings: list[dict[str, str]] = []
+    # 预览可能早于控制数秒，停机之后还有录像收尾。只用跟随区间的原始相机
+    # 时间戳做门槛检查，保留全片诊断。不能用已重采样的 30 Hz 对齐窗反推帧率。
+    times = [frame["t_obs_ns"] for frame in motion["frames"]]
     stats: dict[str, Any] = {
-        "views": {view: _view_stats(views[view]) for view in VIEWS},
+        "views": {},
+        "recording_views": {view: _view_stats(views[view]) for view in VIEWS},
     }
     for view in VIEWS:
-        item = stats["views"][view]
-        if item["frames"] < 2 or item["fps"] < MIN_FPS:
+        stamps = views[view]
+        start, stop = bisect_left(stamps, times[0]), bisect_right(stamps, times[-1])
+        # 极短片段首窗可能配对到控制起点前一帧，只补入一帧新鲜的因果观测。
+        if stop - start == 1 and start and times[0] - stamps[start - 1] <= round(NS / FPS):
+            start -= 1
+        active = stamps[start:stop]
+        item = _view_stats(active)
+        stats["views"][view] = item
+        if len(active) < 2 or (len(active) - 1) * NS < MIN_FPS * (active[-1] - active[0]):
             hard.append(
                 _issue(
                     "fps_low",
-                    f"{VIEW_LABELS[view]}有效帧率 {item['fps']:.2f} FPS < {MIN_FPS}",
+                    f"{VIEW_LABELS[view]}{view_scope}有效帧率 {item['fps']:.2f} FPS < {MIN_FPS}",
                 )
+            )
+        # 只统计首末相机帧之间的 FPS 会漏掉两端长时间无画面的异常。
+        if active and max(active[0] - times[0], times[-1] - active[-1]) > GAP_REVIEW_MS * 1e6:
+            hard.append(
+                _issue("view_coverage", f"{VIEW_LABELS[view]}{view_scope}开头或结尾缺图超过 {GAP_REVIEW_MS:g} ms")
             )
         if item["gap_gt_50ms"] > 0:
             warnings.append(
                 _issue(
                     "frame_gap",
-                    f"{VIEW_LABELS[view]}有 {item['gap_gt_50ms']} 次 >{GAP_REVIEW_MS:g} ms 间隔"
+                    f"{VIEW_LABELS[view]}{view_scope}有 {item['gap_gt_50ms']} 次 >{GAP_REVIEW_MS:g} ms 间隔"
                     f"（最大 {item['gap_max_ms']:.1f} ms）",
                 )
             )
 
-    times = [frame["t_obs_ns"] for frame in motion["frames"]]
     span = times[-1] - times[0] if len(times) > 1 else 0
     control_hz = (len(times) - 1) * NS / span if span > 0 else 0.0
     stats["control"] = {
@@ -621,14 +770,19 @@ def qc_episode(
         "write_failed": sum(1 for frame in motion["frames"] if not frame.get("write_ok")),
         "dropped": motion["dropped"],
         "invalid_events": motion["invalid"],
+        "ignored_tail_seq": motion.get("ignored_tail_seq"),
         "stop_reason": motion["stop_reason"],
         "t_first_ns": times[0],
         "t_last_ns": times[-1],
     }
     if control_hz < MIN_CONTROL_HZ:
         hard.append(_issue("control_fps_low", f"控制循环 {control_hz:.2f} Hz < {MIN_CONTROL_HZ} Hz"))
-    if motion["invalid"] or motion["stop_reason"] is None:
-        hard.append(_issue("incomplete_log", "控制帧时间戳缺失或运动日志缺少停止记录，请复核原始 JSONL"))
+    if motion["invalid"] or motion["stop_reason"] is None or motion.get("sequence_error"):
+        hard.append(_issue("incomplete_log", "控制帧时间戳、序号、帧总数或停止记录异常，请复核原始 JSONL"))
+    if (seq := motion.get("ignored_tail_seq")) is not None:
+        warnings.append(_issue("ignored_tail", f"操作中断且已确认卸力，第 {seq} 帧未尝试写入，仅保留在原日志"))
+    if motion.get("release_verified") is False:
+        hard.append(_issue("release_failed", "停机卸力复核未通过"))
     if motion["dropped"] > 0:
         hard.append(_issue("log_dropped", f"运动日志写入滞后，丢失 {motion['dropped']} 条记录"))
 
@@ -671,8 +825,9 @@ def qc_episode(
         hard.append(_issue("control_gap", f"{gaps} 个 30 Hz 窗没有控制记录（空窗）"))
     if missing_top or missing_wrist:
         hard.append(_issue("frame_missing", f"配对缺帧：主摄 {missing_top} 窗，腕摄 {missing_wrist} 窗"))
-    if write_fail:
-        hard.append(_issue("write_failed", f"{write_fail} 个对齐周期写入未成功"))
+    # 60 Hz 中的失败不能被 30 Hz 抽样遗漏。
+    if (failures := stats["control"]["write_failed"]) or write_fail:
+        hard.append(_issue("write_failed", f"{failures} 个控制周期写入未成功，涉及 {write_fail} 个对齐窗"))
     if bad_state or bad_action:
         hard.append(_issue("state_action_missing", f"状态缺失 {bad_state} 帧，动作缺失 {bad_action} 帧"))
     if repeat_top or repeat_wrist:
@@ -697,6 +852,32 @@ def qc_episode(
         hard.extend(extra_hard)
         warnings.extend(extra_warn)
     return {"hard_errors": hard, "warnings": warnings, "stats": stats}
+
+
+def pick_clip_qc(data: dict, s: int, h: int) -> dict:
+    """按实际入片的原始相机、控制时间戳质检，包含 S 和 H。"""
+    rows = data["rows"][s : h + 1]
+    views = {
+        name: stamps[getattr(rows[0], name + "_frame") : getattr(rows[-1], name + "_frame") + 1]
+        for name, stamps in data["views"].items()
+    }
+    motion = data["motion"]
+    frames = motion["frames"][rows[0].control_index : rows[-1].control_index + 1]
+    return qc_episode(views, dict(motion, frames=frames, ignored_tail_seq=None), rows, view_scope=" S–H 段")
+
+
+def _pick_errors(qc: dict) -> list:
+    """全程仅相机平均帧率可由 S–H 实测替代，其他硬错仍然阻断。"""
+    if "pick" not in qc:
+        return qc["hard_errors"]
+    return [e for e in qc["hard_errors"] if e["code"] != "fps_low"] + qc["pick"]["hard_errors"]
+
+
+def _check_pick_quality(qc: dict, data: dict, stages: dict) -> None:
+    if any(e["code"] != "fps_low" for e in qc["hard_errors"]):
+        return
+    qc["pick"] = pick_clip_qc(data, stages["S"], stages["H"])
+    qc["pick_only"] = bool(qc["hard_errors"]) and not _pick_errors(qc)
 
 
 # ── 阶段帧与状态 ────────────────────────────────────────────────────────────
@@ -884,6 +1065,7 @@ def _control_entry(trial_id: str, row: AlignedRow, rec: dict[str, Any]) -> dict[
         "load_raw": rec.get("load_raw"),
         "j6_state": rec.get("j6_state"),
         "j6_contact_raw": rec.get("j6_contact_raw"),
+        "j6_contact_reason": rec.get("j6_contact_reason"),
         "j6_relief_raw": rec.get("j6_relief_raw"),
         "limited": rec.get("limited"),
     }
@@ -951,6 +1133,9 @@ def _print_summary(session: dict[str, Any], session_json: Path | None = None) ->
     issues = [f"✗[{i['code']}] {i['detail']}" for i in qc["hard_errors"]] + [
         f"![{i['code']}] {i['detail']}" for i in qc["warnings"]
     ]
+    if "pick" in qc:
+        parts.append("仅 S–H 通过，完整取放未通过" if qc["pick_only"] else "已另查 S–H")
+        issues.extend(f"✗[S–H] {i['detail']}" for i in qc["pick"]["hard_errors"])
     if issues:
         parts.append("问题 " + "；".join(issues))
     if session_json is not None:
@@ -1009,6 +1194,7 @@ def ingest_episode(
     session: dict[str, Any] = {
         "version": 1,
         "protocol": PROTOCOL_VERSION,
+        "alignment_mode": "causal_pair_v2",
         "trial_id": meta["trial_id"],
         "batch_id": meta["batch_id"],
         "dataset_id": meta["dataset_id"],
@@ -1078,14 +1264,24 @@ def _apply_stages(
         extra_hard, extra_warn = _stage_qc_issues(rows, stages, session["total_frames"])
         qc["hard_errors"].extend(extra_hard)
         qc["warnings"].extend(extra_warn)
+    qc.pop("pick", None)
+    qc.pop("pick_only", None)
+    if _stages_complete(stages) and stages.get("H") is not None and mark != "留档":
+        video, log = Path(session["video_dir"]), Path(session["motion_log"])
+        if session.get("source_sha256") and _source_hashes(video, log) != session["source_sha256"]:
+            raise ValueError("原片或日志已变化，请重新登记")
+        data = compute_episode(video, log, legacy="alignment_mode" not in session)
+        if len(data["rows"]) != session["total_frames"]:
+            raise ValueError("原片对齐帧数已变化，请重新登记")
+        _check_pick_quality(qc, data, stages)
     status = _status_for(qc, stages)
     if mark == "留档":
         status = "留档"
     elif mark == "待复核":
         status = "待复核"
     elif mark == "合格":
-        if qc["hard_errors"]:
-            raise ValueError(f"存在硬性问题，不能标为合格：{qc['hard_errors']}")
+        if errors := _pick_errors(qc):
+            raise ValueError(f"存在硬性问题，不能标为合格：{errors}")
         status = "合格"
     elif mark is not None and mark not in ("待标注",):
         raise ValueError(f"未知 --mark {mark!r}，可选 合格 / 待复核 / 留档")
@@ -1121,11 +1317,7 @@ def _annotate_tk(
             "tkinter 或 Pillow 不可用，无法打开标注窗口；也可改用 --frames S,G,L,B,R,E 直接填写阶段帧"
         ) from exc
 
-    caps = {view: cv2.VideoCapture(str(video_dir / f"{view}.mp4")) for view in VIEWS}
-    if not all(cap.isOpened() for cap in caps.values()):
-        for cap in caps.values():
-            cap.release()
-        raise RuntimeError("无法打开双摄 MP4，请确认视频可解码或改用 --frames")
+    caps = {view: _ReviewVideo(video_dir / f"{view}.mp4") for view in VIEWS}
 
     stages: dict[str, int | None] = {key: initial.get(key) for key in PICK_STAGE_KEYS}
     state: dict[str, Any] = {"index": 0, "playing": False, "after": None, "result": None}
@@ -1143,15 +1335,7 @@ def _annotate_tk(
             if file_no is None:
                 images[view] = np.zeros(IMAGE_SHAPE, dtype=np.uint8)
                 continue
-            cap = caps[view]
-            cap.set(cv2.CAP_PROP_POS_FRAMES, int(file_no))
-            ok, frame = cap.read()
-            if not ok:
-                cap.set(cv2.CAP_PROP_POS_FRAMES, int(file_no))
-                ok, frame = cap.read()
-            if not ok:
-                raise RuntimeError(f"无法解码{VIEW_LABELS[view]}第 {i} 帧（视频文件帧 {file_no}）")
-            images[view] = frame
+            images[view] = caps[view].get_bgr(int(file_no))
         if len(cache) > 12:
             cache.pop(next(iter(cache)))
         cache[i] = images
@@ -1300,7 +1484,7 @@ def _annotate_tk(
     finally:
         stop_play()
         for cap in caps.values():
-            cap.release()
+            cap.close()
     return state["result"]
 
 
@@ -1317,11 +1501,7 @@ def _annotate_interactive(
     total = session["total_frames"]
     if len(align_rows) != total:
         raise RuntimeError("alignment.csv 与 total_frames 不一致，无法按对齐帧号标注")
-    caps = {view: cv2.VideoCapture(str(video_dir / f"{view}.mp4")) for view in VIEWS}
-    if not all(cap.isOpened() for cap in caps.values()):
-        for cap in caps.values():
-            cap.release()
-        raise RuntimeError("无法打开双摄 MP4，请确认视频可解码或改用 --frames")
+    caps = {view: _ReviewVideo(video_dir / f"{view}.mp4") for view in VIEWS}
     stages: dict[str, int | None] = {key: session.get("stages", {}).get(key) for key in PICK_STAGE_KEYS}
     index = 0
     playing = False
@@ -1338,12 +1518,7 @@ def _annotate_interactive(
             if file_no is None:
                 images[view] = np.zeros(IMAGE_SHAPE, dtype=np.uint8)
                 continue
-            cap = caps[view]
-            cap.set(cv2.CAP_PROP_POS_FRAMES, int(file_no))
-            ok, frame = cap.read()
-            if not ok:
-                raise RuntimeError(f"无法解码{VIEW_LABELS[view]}第 {i} 帧（视频文件帧 {file_no}）")
-            images[view] = frame
+            images[view] = caps[view].get_bgr(int(file_no))
         if len(cache) > 12:
             cache.pop(next(iter(cache)))
         cache[i] = images
@@ -1399,7 +1574,7 @@ def _annotate_interactive(
         cv2.namedWindow("DualArmLab stage annotate", cv2.WINDOW_NORMAL)
     except cv2.error:
         for cap in caps.values():
-            cap.release()
+            cap.close()
         print("当前 OpenCV 无图形界面支持（headless），改用 tkinter 标注窗口。", flush=True)
         initial = {key: stages.get(key) for key in PICK_STAGE_KEYS}
         return _annotate_tk(session, video_dir, total, initial, align_rows)
@@ -1444,7 +1619,7 @@ def _annotate_interactive(
                 return None
     finally:
         for cap in caps.values():
-            cap.release()
+            cap.close()
         with contextlib.suppress(Exception):
             cv2.destroyAllWindows()
 
@@ -1495,6 +1670,28 @@ class VideoFrames:
             self.container.close()
 
 
+class _ReviewVideo:
+    """复核与导出按相同帧序解码。可变帧率 MP4 按估算时间跳转可能读到错误帧。"""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.reader: VideoFrames | None = None
+
+    def get_bgr(self, index: int):
+        import cv2
+
+        if self.reader is not None and index < self.reader.index:
+            self.close()
+        if self.reader is None:
+            self.reader = VideoFrames(self.path)
+        return cv2.cvtColor(self.reader.get(index), cv2.COLOR_RGB2BGR)
+
+    def close(self) -> None:
+        if self.reader is not None:
+            self.reader.close()
+            self.reader = None
+
+
 def _dataset_features() -> dict[str, Any]:
     vector = {"dtype": "float32", "shape": (6,), "names": list(AXES)}
     image = {
@@ -1526,6 +1723,7 @@ def _episode_csv_row(session: dict[str, Any], episode_index: int | str = "") -> 
         "status": session.get("status", ""),
         "total_frames": session.get("total_frames", ""),
         **{key: "" if stages.get(key) is None else stages[key] for key in PICK_STAGE_KEYS},
+        "quality_scope": "S-H" if session["qc"].get("pick_only") else "full",
         "top_fps": views.get("top", {}).get("fps", ""),
         "wrist_fps": views.get("wrist", {}).get("fps", ""),
         "top_gaps_gt_50ms": views.get("top", {}).get("gap_gt_50ms", ""),
@@ -1605,6 +1803,8 @@ def command_export(args: argparse.Namespace) -> None:
         raise ValueError(
             f"批次 {batch_id} 没有状态为「合格」的试次。先用 annotate 标阶段帧、用 report 查看问题。当前：{', '.join(skipped)}"
         )
+    if not args.pick_only and any(s["qc"].get("pick_only") for s in eligible):
+        raise ValueError("批次含仅抓取段合格的试次，请使用 --pick-only 导出")
     dataset_ids = {s["dataset_id"] for s in eligible}
     splits = {s["split"] for s in eligible}
     sources = {s["source"] for s in eligible}
@@ -1707,13 +1907,17 @@ def command_export(args: argparse.Namespace) -> None:
             parse_stage_text(",".join(str(v) for v in stage_values), session["total_frames"])
             video_dir = Path(session["video_dir"])
             motion_path = Path(session["motion_log"])
-            data = compute_episode(video_dir, motion_path)
+            # 旧试次的人工标注和预览按每窗首帧生成，不静默替换已复核的数据。
+            data = compute_episode(video_dir, motion_path, legacy="alignment_mode" not in session)
             rows: list[AlignedRow] = data["rows"]
             if len(rows) != session["total_frames"]:
                 raise RuntimeError(
                     f"{session['trial_id']} 源录像/日志已变化：当前对齐 {len(rows)} 帧，登记 {session['total_frames']} 帧"
                 )
-            errors = qc_episode(data["views"], data["motion"], rows, stages)["hard_errors"]
+            qc = qc_episode(data["views"], data["motion"], rows, stages)
+            if args.pick_only:
+                _check_pick_quality(qc, data, stages)
+            errors = _pick_errors(qc)
             if errors:
                 raise RuntimeError(f"{session['trial_id']} 重新质检未通过，不能导出。{errors}")
             s_start, s_end = stages["S"], stages[clip_end]
@@ -1839,6 +2043,7 @@ def command_export(args: argparse.Namespace) -> None:
                     "cube": session["cube"],
                     "box": session["box"],
                     "video_id": session.get("video_id"),
+                    "quality_scope": "S-H" if qc.get("pick_only") else "full",
                     "source_sha256": session.get("source_sha256"),
                     "video_dir": session["video_dir"],
                     "motion_log": session["motion_log"],
@@ -1897,7 +2102,7 @@ def command_export(args: argparse.Namespace) -> None:
         "clock": {
             "source": "time.perf_counter",
             "unit": "ns",
-            "alignment": "T[k]=t0+round(k*1e9/30); 每窗取首个控制周期，双摄取不晚于 t_obs 的最新帧",
+            "alignment": "T[k]=t0+round(k*1e9/30); 按试次对齐模式选完整控制周期，双摄取不晚于 t_obs 的最新帧",
         },
         "software": {
             "python": platform.python_version(),
@@ -1905,6 +2110,7 @@ def command_export(args: argparse.Namespace) -> None:
             "repo_commit": _git_commit(repo),
         },
         "chunk_size": chunk_size,
+        "alignment_modes": {s["trial_id"]: s.get("alignment_mode", "first") for s in eligible},
         "episodes": manifest_episode_meta,
         "skipped_trials": skipped,
         "created_at": _iso(),
@@ -2103,6 +2309,79 @@ def _print_next_steps(out_root: Path, batch_id: str, trial_id: str, split: str) 
     print(shlex.join([*base, "export", *common]))
 
 
+def _pick_review(out_root: Path, session: dict[str, Any]) -> None:
+    """独立保存建议，保留整条质检及已有标注，不生成训练数据。"""
+    if __package__:
+        from .grasp_clip import extract
+    else:
+        from grasp_clip import extract
+
+    batch, trial = session["batch_id"], session["trial_id"]
+    folder = _session_dir(out_root, batch, trial) / datetime.now().strftime("pick_%Y%m%d_%H%M%S_%f")
+    report = extract(Path(session["video_dir"]), Path(session["motion_log"]), folder, session=session)
+    # 重算旧试次时同步相机质检，否则原片预览阶段的 fps_low 仍会阻止人工复核。
+    # 报告可能带候选阶段，保留已有人工标注、状态和其他检查结果。
+    qc, fresh = session["qc"], report["full_session"]
+    for key in ("views", "recording_views"):
+        qc["stats"][key] = fresh["stats"][key]
+    refreshed = {"fps_low", "frame_gap", "view_coverage"}
+    if fresh["stats"]["control"].get("ignored_tail_seq") is not None:
+        # 复算确认只多出一个从未发送的尾周期，同步会话及 qc.json 摘要，保留原始日志。
+        qc["stats"]["control"] = fresh["stats"]["control"]
+        refreshed.update({"incomplete_log", "ignored_tail"})
+    for key in ("hard_errors", "warnings"):
+        qc[key] = [e for e in qc[key] if e["code"] not in refreshed]
+        qc[key].extend(e for e in fresh[key] if e["code"] in refreshed)
+    stages = report.get("stages")
+    session.pop("pick_review_error", None)
+    session["pick_review"] = {
+        "folder": str(folder),
+        "stages": stages,
+        "reasons": report["reasons"],
+        "review_notes": report.get("review_notes", []),
+        "clip_views": report.get("quality", {}).get("stats", {}).get("views"),
+        "status": report["status"],
+        "diagnostic": report.get("diagnostic"),
+        "review_segment": report.get("review_segment"),
+        "return_stop": report.get("return_stop"),
+    }
+    session["updated_at"] = _iso()
+    _save_session(_session_path(out_root, batch, trial), session)
+    if stages:
+        print("请回看完整取放、七帧拼图与 S–H 预览，核对真实悬停、离桌、抬稳、首次搬运请求和入框。")
+        print("确认七帧无误后可使用 annotate --accept-pick，仍须人工标合格。")
+        print("复核拼图", _write_stage_preview(out_root, batch, trial, session, stages, folder=folder))
+
+
+def _after_record(args: argparse.Namespace, out_root: Path, session: dict[str, Any]) -> None:
+    if args.no_auto_pick or args.stages or session["split"] not in ("pilot", "train", "val"):
+        return
+    try:
+        _pick_review(out_root, session)
+    except (Exception, KeyboardInterrupt) as exc:
+        # 采集已停止且原片已登记。保留中断语义和原始保护记录，不自动重试。
+        batch, trial = session["batch_id"], session["trial_id"]
+        retry = shlex.join([
+            sys.executable, str(Path(__file__).with_name("so101.py")), "record", "suggest", "--pick-only",
+            "--output-root", str(out_root), "--batch-id", batch, "--trial-id", trial,
+        ])
+        error = f"{type(exc).__name__} {exc}".rstrip()
+        print(f"! {trial} 原片已登记，自动复核未完成。{error}\n离线重试  {retry}", flush=True)
+        session["pick_review_error"] = {"reason": error, "retry": retry}
+        try:
+            _save_session(_session_path(out_root, batch, trial), session)
+        except OSError as save_error:
+            print(f"! 无法记录复核错误。{save_error}", file=sys.stderr)
+        if isinstance(exc, KeyboardInterrupt):
+            raise
+
+
+def _pending_pick(session: dict[str, Any]) -> dict[str, int] | None:
+    if session["status"] in ("合格", "留档") or any(v is not None for v in session["stages"].values()):
+        return None
+    return session.get("pick_review", {}).get("stages")
+
+
 def command_ingest(args: argparse.Namespace) -> None:
     repo = _repo_root()
     out_root = _resolve_out(args.output_root)
@@ -2110,6 +2389,7 @@ def command_ingest(args: argparse.Namespace) -> None:
     meta = _metadata_from_args(args, repo, out_root)
     motion = Path(args.motion_log).expanduser() if args.motion_log else None
     session = ingest_episode(repo, out_root, video_dir, motion, meta, args.stages, force=args.force)
+    _after_record(args, out_root, session)
     _print_next_steps(out_root, meta["batch_id"], session["trial_id"], meta["split"])
 
 
@@ -2127,6 +2407,11 @@ def run_video_teleop() -> Path:
 
 
 def command_collect(args: argparse.Namespace) -> None:
+    if TYPE_CHECKING or __package__:
+        from .record_video import GuardStop
+    else:
+        from record_video import GuardStop
+
     repo = _repo_root()
     out_root = _resolve_out(args.output_root)
     if args.episodes < 1:
@@ -2149,12 +2434,33 @@ def command_collect(args: argparse.Namespace) -> None:
             meta["trial_id"] = _next_trial_id(out_root, split)
             _validate_meta(meta)
         _new_trial_path(out_root, meta, args.force)
-        video_dir = run_video_teleop()
+        motion_log = None
+        guard_reason = None
+        try:
+            video_dir = run_video_teleop()
+        except GuardStop as exc:
+            if TYPE_CHECKING or __package__:
+                from .grasp_clip import return_stop_frame
+            else:
+                from grasp_clip import return_stop_frame
+
+            # 只登记确实属于本轮的完整原片。失败周期和原始保护原因均保留在整条质检中。
+            video_dir = exc.folder
+            motion_log = find_motion_log(video_dir)
+            motion = load_motion_log(motion_log, video_id=video_dir.name)
+            if motion["stop_reason"] != exc.reason or return_stop_frame(motion) is None:
+                raise
+            guard_reason = exc.reason
+            print("J2 保护停机，已确认卸力和双摄收尾，正在离线登记。", flush=True)
         stages = args.stages if current == 0 else None
         try:
-            session = ingest_episode(repo, out_root, video_dir, None, meta, stages, force=args.force)
+            session = ingest_episode(repo, out_root, video_dir, motion_log, meta, stages, force=args.force)
         except (OSError, ValueError, RuntimeError) as exc:
             raise RuntimeError(f"本次未写入（{video_dir}）：{exc}") from exc
+        _after_record(args, out_root, session)
+        if guard_reason:
+            print(f"保护停机，{guard_reason}。{session['trial_id']} 原片已登记待复核，采集已停止。", flush=True)
+            raise SystemExit(1)
         if current == args.episodes - 1:
             _print_next_steps(out_root, batch_id, session["trial_id"], split)
 
@@ -2315,27 +2621,27 @@ def _write_stage_preview(
     trial_id: str,
     session: dict[str, Any],
     stages: dict[str, int],
+    *,
+    folder: Path | None = None,
 ) -> Path:
-    """把六个候选阶段帧拼成一张大图，方便快速人工核对。"""
+    """把六或七个候选阶段帧拼成一张大图，方便快速人工核对。"""
     import cv2  # type: ignore
 
     video_dir = Path(session["video_dir"])
     rows = _load_alignment_objs(_session_dir(out_root, batch_id, trial_id) / "alignment.csv")
-    caps = {view: cv2.VideoCapture(str(video_dir / f"{view}.mp4")) for view in VIEWS}
-    if not all(cap.isOpened() for cap in caps.values()):
-        for cap in caps.values():
-            cap.release()
-        raise RuntimeError("无法打开双摄 MP4 生成复核拼图")
+    caps = {view: _ReviewVideo(video_dir / f"{view}.mp4") for view in VIEWS}
     labels = {"S": "start", "G": "close", "L": "lift", "B": "above box", "R": "release", "E": "withdraw"}
+    labels["H"] = "handoff"
+    keys = _stage_keys(stages)
     cell_w, cell_h = 320, 240
     head_h = 34
     label_w = 190
     canvas_w = label_w + cell_w * 2
     import numpy as np  # type: ignore
 
-    canvas = np.zeros((head_h * len(STAGE_KEYS) + cell_h * len(STAGE_KEYS), canvas_w, 3), dtype=np.uint8)
+    canvas = np.zeros(((head_h + cell_h) * len(keys), canvas_w, 3), dtype=np.uint8)
     try:
-        for idx, key in enumerate(STAGE_KEYS):
+        for idx, key in enumerate(keys):
             fi = stages[key]
             row = rows[fi]
             y0 = idx * (head_h + cell_h)
@@ -2348,10 +2654,7 @@ def _write_stage_preview(
                 frame_no = getattr(row, frame_attr)
                 if frame_no is None:
                     continue
-                caps[view].set(cv2.CAP_PROP_POS_FRAMES, int(frame_no))
-                ok, image = caps[view].read()
-                if not ok:
-                    continue
+                image = caps[view].get_bgr(int(frame_no))
                 image = cv2.resize(image, (cell_w, cell_h))
                 cv2.putText(
                     image,
@@ -2368,9 +2671,10 @@ def _write_stage_preview(
                 ] = image
     finally:
         for cap in caps.values():
-            cap.release()
-    out_path = _session_dir(out_root, batch_id, trial_id) / "stage_preview.jpg"
-    cv2.imwrite(str(out_path), canvas, [cv2.IMWRITE_JPEG_QUALITY, 85])
+            cap.close()
+    out_path = (folder or _session_dir(out_root, batch_id, trial_id)) / "stage_preview.jpg"
+    if not cv2.imwrite(str(out_path), canvas, [cv2.IMWRITE_JPEG_QUALITY, 85]):
+        raise OSError(f"无法保存拼图 {out_path}")
     return out_path
 
 
@@ -2380,6 +2684,11 @@ def command_suggest(args: argparse.Namespace) -> None:
     if not path.is_file():
         raise ValueError(f"找不到试次记录 {path}")
     session = json.loads(path.read_text(encoding="utf-8"))
+    if args.pick_only or ("pick_review" in session and not args.six_only):
+        if args.apply:
+            raise ValueError("专项建议只供复核，请核对原片后用 annotate --accept-pick")
+        _pick_review(out_root, session)
+        return
     control_path = _session_dir(out_root, args.batch_id, args.trial_id) / "control.jsonl"
     if not control_path.is_file():
         raise ValueError(f"找不到控制记录 {control_path}")
@@ -2420,6 +2729,7 @@ def command_suggest(args: argparse.Namespace) -> None:
                     args.batch_id,
                     "--trial-id",
                     args.trial_id,
+                    "--six-only",
                     "--apply",
                 ]
             )
@@ -2440,12 +2750,20 @@ def command_annotate(args: argparse.Namespace) -> None:
         raise ValueError(f"找不到试次记录 {path}")
     session = json.loads(path.read_text(encoding="utf-8"))
     stages: dict[str, int] | None = None
-    if args.frames:
+    if args.accept_pick:
+        stages = _pending_pick(session)
+        if not stages or set(stages) != set(PICK_STAGE_KEYS):
+            raise ValueError("没有可确认的七帧候选，或已有人工标注，请使用 annotate 复核")
+        if _source_hashes(Path(session["video_dir"]), Path(session["motion_log"])) != session["source_sha256"]:
+            raise ValueError("原片或日志已变化，请重新登记")
+    elif args.frames:
         stages = parse_stage_text(args.frames, session["total_frames"])
     elif args.h_frame is not None:
         if not _stages_complete(session["stages"]):
             raise ValueError("补 H 前请先标全 S,G,L,B,R,E，或用 --frames 一次给出七帧")
         stages = {**session["stages"], "H": args.h_frame}
+    elif args.mark == "合格" and not _stages_complete(session["stages"]):
+        raise ValueError("请先复核并标注阶段帧，明确采纳候选时加 --accept-pick")
     elif args.mark and _stages_complete(session.get("stages", {})):
         # 已标全阶段帧、仅改状态时不再弹标注窗口。
         stages = session["stages"].copy()
@@ -2454,14 +2772,19 @@ def command_annotate(args: argparse.Namespace) -> None:
         if not video_dir.is_dir():
             raise ValueError(f"录像目录不存在：{video_dir}")
         rows = _load_alignment_objs(_session_dir(out_root, args.batch_id, args.trial_id) / "alignment.csv")
+        if candidate := _pending_pick(session):
+            print("已预填七个候选帧，请核对并调整，保存后才写入正式标注。")
+            session = dict(session, stages=candidate)
         stages = _annotate_interactive(session, video_dir, rows)
         if stages is None:
             return
     result = _apply_stages(out_root, args.batch_id, args.trial_id, stages, mark=args.mark)
-    if result["status"] == "合格":
+    if result["status"] == "合格" and result["qc"].get("pick_only"):
+        print("已人工确认抓取段。完整取放未通过，只有 train/val 可用 export --pick-only 导出抓取段。")
+    elif result["status"] == "合格":
         print(f"已人工确认合格，可以继续采集，或运行 export 导出批次 {args.batch_id}。")
     elif result["status"] == "待复核":
-        if result["qc"].get("hard_errors"):
+        if _pick_errors(result["qc"]):
             print("存在硬性问题，暂不能标为合格；请用 report 查看。")
         else:
             print(
@@ -2499,6 +2822,19 @@ def command_report(args: argparse.Namespace) -> None:
             f"{align.get('gap_windows', 0):>5}{align.get('write_failed_windows', 0):>5}"
             f"{str(align.get('max_age_ms')):>9}{str(align.get('max_skew_ms')):>9}  {stage_text}"
         )
+        if s["qc"].get("pick_only"):
+            print("  仅 S–H 通过质检，完整取放未通过")
+        for issue in s["qc"].get("pick", {}).get("hard_errors", []):
+            print("  S–H 未通过", issue["detail"])
+        if error := s.get("pick_review_error"):
+            print("  自动复核未完成", error["reason"])
+            print("  离线重试", error["retry"])
+        if review := s.get("pick_review"):
+            print("  自动建议", review["stages"] or "，".join(review["reasons"]), review["folder"])
+            if clip_views := review.get("clip_views"):
+                print(f"  S–H 实测 主摄 {clip_views['top']['fps']:.2f} 腕摄 {clip_views['wrist']['fps']:.2f} FPS")
+            if segment := review.get("review_segment"):
+                print("  独立复核片段", segment["start"], "至", segment["end"], segment["video"])
     problems = [s for s in sessions if s["qc"].get("hard_errors") or s["qc"].get("warnings")]
     if problems:
         print("")
@@ -2508,6 +2844,17 @@ def command_report(args: argparse.Namespace) -> None:
                 print(f"  ✗ [{issue['code']}] {issue['detail']}")
             for issue in s["qc"].get("warnings", []):
                 print(f"  ! [{issue['code']}] {issue['detail']}")
+
+
+def command_grasp(args: argparse.Namespace) -> None:
+    if __package__:
+        from .grasp_clip import extract
+    else:
+        from grasp_clip import extract
+
+    video = args.video_dir.expanduser().resolve()
+    log = args.motion_log.expanduser().resolve() if args.motion_log else find_motion_log(video)
+    extract(video, log, args.output.expanduser().resolve())
 
 
 def add_commands(parser: argparse.ArgumentParser) -> None:
@@ -2531,6 +2878,7 @@ def add_commands(parser: argparse.ArgumentParser) -> None:
         p.add_argument("--reviewer", default="", help="复核人")
         p.add_argument("--notes", default="", help="备注")
         p.add_argument("--stages", help="阶段帧 S,G,L,[H],B,R,E，录后已知时可一次给出")
+        p.add_argument("--no-auto-pick", action="store_true", help="只登记原片，跳过默认的单块 S–H 自动复核")
         p.add_argument("--force", action="store_true", help="允许覆盖已存在的同编号试次记录")
 
     collect = sub.add_parser("collect", help="引导录制一条遥操数据并保存对齐记录")
@@ -2542,11 +2890,17 @@ def add_commands(parser: argparse.ArgumentParser) -> None:
     ingest.add_argument("--video-dir", required=True, help="video --teleop 生成的录像目录")
     ingest.add_argument("--motion-log", help="同次遥操 JSONL。旧录像没有 video_id 时需显式指定")
 
+    grasp = sub.add_parser("grasp", help="离线截取黑块 S–H，输出待复核的双摄预览与诊断，不导出训练集")
+    grasp.add_argument("--video-dir", type=Path, required=True, help="原始双摄录像目录")
+    grasp.add_argument("--motion-log", type=Path, help="同次遥操 JSONL，默认按 video_id 匹配")
+    grasp.add_argument("--output", type=Path, required=True, help="尚不存在的新目录")
+
     annotate = sub.add_parser("annotate", help="标注或修改阶段帧 S/G/L/[H]/B/R/E")
     annotate.add_argument("--output-root", default=str(Path.home() / "dualarmlab-data"))
     annotate.add_argument("--batch-id", type=_identifier, required=True)
     annotate.add_argument("--trial-id", type=_identifier, required=True)
     points = annotate.add_mutually_exclusive_group()
+    points.add_argument("--accept-pick", action="store_true", help="人工核对后采纳七个候选帧，不覆盖已有标注")
     points.add_argument("--frames", help="指定 S,G,L,H,B,R,E 或原六阶段 S,G,L,B,R,E，跳过交互窗口")
     points.add_argument("--h-frame", type=int, help="给已标注的试次补 H，填抬稳后开始搬运前的最后一帧")
     annotate.add_argument(
@@ -2564,6 +2918,9 @@ def add_commands(parser: argparse.ArgumentParser) -> None:
     suggest.add_argument("--output-root", default=str(Path.home() / "dualarmlab-data"))
     suggest.add_argument("--batch-id", type=_identifier, required=True)
     suggest.add_argument("--trial-id", type=_identifier, required=True)
+    mode = suggest.add_mutually_exclusive_group()
+    mode.add_argument("--six-only", action="store_true", help="按旧版六帧流程复核完整抓放，不推断 H")
+    mode.add_argument("--pick-only", action="store_true", help="复算单块七帧及 S–H 预览，保留人工标注")
     suggest.add_argument("--apply", action="store_true", help="把候选阶段帧写入试次（状态为待复核）")
 
     export = sub.add_parser("export", help="导出合格试次为 LeRobotDataset v3")
@@ -2580,6 +2937,7 @@ def run(args: argparse.Namespace) -> None:
         "check": command_check,
         "collect": command_collect,
         "ingest": command_ingest,
+        "grasp": command_grasp,
         "annotate": command_annotate,
         "report": command_report,
         "suggest": command_suggest,
