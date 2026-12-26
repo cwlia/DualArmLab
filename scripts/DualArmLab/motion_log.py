@@ -53,6 +53,7 @@ class MotionLog:
         self._queue: Queue[dict[str, object] | None] = Queue(maxsize=512)
         self._started = time.monotonic()
         self._previous: float | None = None
+        self.torque_release_verified: bool | None = None
         self._frames = 0
         self._dropped = 0
         self._error: Exception | None = None
@@ -114,7 +115,13 @@ class MotionLog:
                 reason = f"{type(exc).__name__} {exc}".strip()
                 raise
             finally:
-                self.event("stop", reason=reason, frames=self._frames, dropped=self._dropped)
+                self.event(
+                    "stop",
+                    reason=reason,
+                    frames=self._frames,
+                    dropped=self._dropped,
+                    torque_release_verified=self.torque_release_verified,
+                )
                 self._queue.put(None)
                 worker.join()
                 if self._dropped:

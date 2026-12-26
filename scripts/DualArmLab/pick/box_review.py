@@ -11,7 +11,7 @@ import numpy as np
 
 from ..hover_vision import Cube, candidates, fit_contour
 from . import interior, rim_check as rc
-from .scene import Rim, _align
+from .scene import Rim, _align, blue_rim
 
 GRID = np.indices((161, 161))[::-1].transpose(1, 2, 0) - 80
 
@@ -188,6 +188,11 @@ def _wall_score(camera: rc.TopCalibration, image: np.ndarray, rim: Rim) -> float
 
 def refine(camera, image, height, guide=None, *, strict=False, centered=False):
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    seen, blue = blue_rim(camera, image, height, None if guide is None else guide.pixels)
+    if seen:
+        if blue is None or strict:
+            return None  # strict 专用于白框的侧壁评分。
+        return blue, (False,) * 4, 0.0
     # 欠曝时先提亮供直线搜索和截断判断，不更改原图。
     brightness = float(np.median(gray[::5, ::5]))
     if 40 < brightness < 140:
@@ -955,7 +960,14 @@ def _read_blocks(camera, image, rim, cutoff, evidence):
         for _, quad in evidence.quads:
             cv2.fillConvexPoly(image, np.rint(quad).astype(np.int32), (220, 220, 220))
         gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-    inside, unknown = blobs(camera, gray, rim)
+    mask = np.zeros_like(gray)
+    cv2.fillConvexPoly(mask, np.rint(rim.pixels).astype(np.int32), 1)
+    background = interior.blue_background(image, mask) if rim.blue else None
+    inside_gray = gray
+    if background is not None:
+        inside_gray = gray.copy()
+        inside_gray[background] = 255
+    inside, unknown = blobs(camera, inside_gray, rim)
     partial = [edge for box in unknown if (edge := _partial_edge(camera, gray, rim, box)) is not None]
     cutoff = tuple(flag or i in partial for i, flag in enumerate(cutoff))
     outside = []
@@ -1051,11 +1063,11 @@ def burst(camera, frames, height, *, use_aruco: bool = False, locked=None):
             None,
         )
         if seed is None:
-            raise ValueError("六帧未找到完整白框，请检查画面。")
+            raise ValueError("六帧未找到完整投放框，请检查画面。")
         rows = [measure(camera, f, height, seed, use_aruco=use_aruco) for f in frames]
     hits = [r for r in rows if r is not None]
     if len(hits) != len(frames):
-        raise ValueError(f"仅 {len(hits)}/{len(frames)} 帧找到白框，结果待复核。")
+        raise ValueError(f"仅 {len(hits)}/{len(frames)} 帧找到投放框，结果待复核。")
     if not all(consistent(a, b) for i, a in enumerate(hits) for b in hits[:i]):
         raise ValueError("框口或方块跨帧不一致，请等画面稳定后重试。")
     last = hits[-1]
@@ -1170,6 +1182,13 @@ class RimLock:
     def track(self, camera, frame, height):
         if camera is not self.camera or height != self.rim.height_mm:
             return None
+        if self.rim.blue:
+            # 深蓝边缘低于白框模板的亮度下限。每帧重新拟合并对比初始四角。
+            _, measured = blue_rim(camera, frame, height, self.rim.pixels)
+            if measured is None:
+                return None
+            d = float(np.linalg.norm(measured.xy - self.rim.xy, axis=1).max())
+            return (d, measured) if d <= LOCK_MM else None
         delta = self.estimate(frame)
         d = None if delta is None else float(np.linalg.norm(delta, axis=1).max())
         if d is None or d > LOCK_MM:
@@ -1198,7 +1217,9 @@ def confirm_lock(camera, frames, height, previous=None):
             return None
         first = refine(camera, frames[0], height, seed[0])
         second = refine(camera, frames[1], height, seed[0])
-        if first is None or second is None or min(first[2], second[2]) < 40:
+        if first is None or second is None:
+            return None
+        if not first[0].blue and min(first[2], second[2]) < 40:
             return None
         try:
             first[0].check(second[0], LOCK_MM)

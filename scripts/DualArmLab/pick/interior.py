@@ -100,15 +100,31 @@ def weak_occupancy(
     return unknown
 
 
+def blue_background(image: np.ndarray, mask: np.ndarray) -> np.ndarray | None:
+    """只排除框内与大面积蓝底一致的像素，阴影、低色差和反光暗块继续检查。"""
+    # 主摄 BGR 8 位原图。只用色相会把低亮度黑块上的微弱蓝偏误认为蓝底。
+    b, g, r = cv2.split(cv2.medianBlur(image, 3))
+    contrast = cv2.subtract(b, cv2.max(g, r))
+    inside = mask != 0
+    blue = inside & (contrast >= 20) & (contrast >= b * 0.32)
+    if np.count_nonzero(blue) <= np.count_nonzero(inside) * 0.5:
+        return None
+    return blue
+
+
 def inspect(
     camera: TopCalibration, image: np.ndarray, rim: Rim, known: list[Cube]
 ) -> tuple[list[Cube], tuple[Unresolved, ...]]:
-    """仅补充白框内部独立单块。保留原检测结果，避免框外阈值变化和重复计数。"""
+    """仅补充框口内部独立单块。保留原检测结果，避免框外阈值变化和重复计数。"""
     gray = cv2.medianBlur(cv2.cvtColor(image, cv2.COLOR_BGR2GRAY), 3)
     mask = np.zeros_like(gray)
     cv2.fillConvexPoly(mask, np.rint(rim.pixels).astype(np.int32), 1)
     # 取偏亮的盒底作为背景，抑制盒壁阴影。多块占据中心时不依赖全图曝光。
     threshold = float(np.clip(0.45 * np.percentile(gray[mask != 0], 65), 45, 92))
+    blue = blue_background(image, mask) if rim.blue else None
+    if blue is not None:
+        # 两级分割和实心度校验共用同一张局部工作图，原始画面及框外灰度不变。
+        gray[blue] = 255
     dark = mask & (gray < threshold)
     contours, _ = cv2.findContours(dark, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     quad = rim.pixels.astype(np.float32)

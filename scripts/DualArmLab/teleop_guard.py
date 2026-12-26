@@ -524,7 +524,13 @@ def _holding(
                 raise RuntimeError(f"未能确认从臂全部关节已上力，{joint_values(final)}")
             yield hold
         finally:
-            release_torque(follower)
+            verified = False
+            try:
+                release_torque(follower)
+                verified = True
+            finally:
+                if log is not None:
+                    log.torque_release_verified = verified
             print("已核对从臂的六个关节均已卸力。", flush=True)
 
 

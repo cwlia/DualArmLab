@@ -1,4 +1,4 @@
-"""主摄白框与方块只读复核。默认演示，不连接机械臂。"""
+"""主摄投放框与方块只读复核。默认演示，不连接机械臂。"""
 
 import argparse
 import hashlib
@@ -56,7 +56,7 @@ def marker_label(evidence: box_review.MarkerEvidence, modes: tuple[str, ...]) ->
         return "双码估算  ·  黄虚线，四边未确认"
     if evidence.warning:
         return "回退到边缘  ·  " + evidence.warning
-    return "无双码  ·  使用白框边缘"
+    return "无双码  ·  使用投放框边缘"
 
 
 def _lock_digest(info: dict, template: dict) -> str:
@@ -85,7 +85,7 @@ def _restore_lock(cam, frames, height, meta: dict):
         np.all((ref >= 0) & (ref <= 255)) and np.min(np.linalg.norm(xy - np.roll(xy, 1, axis=0), axis=1)) > 0,
         "锁框模板无效",
     )
-    rim = scene.Rim(pixels, xy, height)
+    rim = scene.Rim(pixels, xy, height, blue=data.get("blue") is True)
     lock = box_review.RimLock(cam, None, rim, reference=ref.astype(np.float32))
     burst = box_review.confirm_lock(cam, frames, height, lock)
     return replace(burst, reused=record["reused"]) if burst is not None else None
@@ -112,7 +112,7 @@ def review(cam, frames, height, tracker=None, *, use_aruco=False, coordinate_fra
             info["lock_active"] = tracker.lock is not None
             info["shift_mm"] = tracker.shift_mm
             if not valid:
-                info["error"] = "变化待复核，虚线为上次位置。" if row else "正在寻找稳定的白框和方块…"
+                info["error"] = "变化待复核，虚线为上次位置。" if row else "正在寻找稳定的投放框和方块…"
                 if tracker.moving:
                     info["error"] = "画面正在变化，等待稳定后重新识别。"
                 elif row is None and use_aruco:
@@ -137,6 +137,8 @@ def review(cam, frames, height, tracker=None, *, use_aruco=False, coordinate_fra
                         "pixels": locked.lock.rim.pixels.tolist(),
                         "profiles": locked.lock.reference.tolist(),
                     }
+                    if locked.lock.rim.blue:
+                        template["blue"] = True
                     info["rim_lock"].update(template=template, digest=_lock_digest(info, template))
             row, spread = box_review.burst(cam, frames, height, use_aruco=use_aruco, locked=locked)
             if locked is not None:
@@ -309,7 +311,7 @@ def replay(
     visual.need(processed > 0, "没有完整的六帧记录")
     if strict:
         print(
-            f"稳定白框 {rim_ok}/{processed}，抓取单块候选 {grasp_ok}/{processed}，投放区可选位 {place_ok}/{processed}。"
+            f"稳定投放框 {rim_ok}/{processed}，抓取单块候选 {grasp_ok}/{processed}，投放区可选位 {place_ok}/{processed}。"
         )
         print(f"只读全场复核通过 {passed}/{processed} 组，未连接设备。")
     return target
@@ -358,7 +360,7 @@ def panel(view, info, message, *, mode="live"):
         for j, part in enumerate(_lines(text, face, 324)[:3]):
             draw.text((660, y + j * (size + 6)), part, font=face, fill=color)
 
-    line(18, "主摄白框复核", 23, "white")
+    line(18, "主摄投放框复核", 23, "white")
     line(59, "仅视觉检测   ·   不控制机械臂")
     line(
         96,
@@ -378,7 +380,7 @@ def panel(view, info, message, *, mode="live"):
     if check:
         line(
             127,
-            f"白框 {check['rim_hits']}/{FRAMES} 帧 · " + ("稳定" if check["rim_stable"] else "待复核"),
+            f"投放框 {check['rim_hits']}/{FRAMES} 帧 · " + ("稳定" if check["rim_stable"] else "待复核"),
             18,
             "#7bc5ff",
         )
@@ -509,7 +511,7 @@ def check_selection(cam, frames, height, *, locked=None):
             # 只读诊断用每帧实测的边缘位移评估占用，不将锁定模板写入运动链。
             groups = [scene.candidates(cam, frame) for frame in frames]
             samples = locked.samples
-            result["rim_method"] = "edge_tracking"
+            result["rim_method"] = "blue_refit" if locked.lock.rim.blue else "edge_tracking"
         rims = [r for r in samples if r is not None]
         result["rim_hits"] = len(rims)
         result["rim_by_frame"] = [r is not None for r in samples]
@@ -523,7 +525,7 @@ def check_selection(cam, frames, height, *, locked=None):
         except (ValueError, cv2.error) as exc:
             grasp["message"] = str(exc)
         try:
-            visual.need(len(rims) == FRAMES, f"白框仅 {len(rims)}/{FRAMES} 帧")
+            visual.need(len(rims) == FRAMES, f"投放框仅 {len(rims)}/{FRAMES} 帧")
             for rim in rims[1:]:
                 rims[0].check(rim)
             result["rim_stable"] = True
@@ -540,7 +542,7 @@ def check_selection(cam, frames, height, *, locked=None):
             place["message"] = str(exc)
         # 兼容原六帧全场检查。不能以任一单项代替全场检查、张爪间距或运动规划。
         observed = scene.assemble(camera=cam, frames=frames, groups=groups, rims=rims, until="place")
-        visual.need(observed.rim is not None, "未定位到完整白框")
+        visual.need(observed.rim is not None, "未定位到完整投放框")
         observed.require_resolved()
         visual.need(bool(observed.outside), "没有可确认的框外方块")
         result.update(
@@ -555,7 +557,7 @@ def check_selection(cam, frames, height, *, locked=None):
         result["message"] = str(exc)
     result["message"] = (
         ("锁框复核 · " if locked else "")
-        + f"白框 {result['rim_hits']}/{FRAMES} · 抓取单块{'有' if grasp['passed'] else '待核'} · 投放区{'有位' if place['passed'] else '待核'}"
+        + f"投放框 {result['rim_hits']}/{FRAMES} · 抓取单块{'有' if grasp['passed'] else '待核'} · 投放区{'有位' if place['passed'] else '待核'}"
         + (" · 全场通过" if result["passed"] else " · 全场未过")
         + " · "
         + result["message"]
@@ -629,7 +631,7 @@ def live(
     suggest_separation=False,
     enable_lock=True,
 ):
-    print("已启用白框双码对照。" if use_aruco else "仅按框沿定位，未启用 ArUco。黄边表示疑似遮挡。")
+    print("已启用投放框双码对照。" if use_aruco else "仅按框沿定位，未启用 ArUco。黄边表示疑似遮挡。")
     if enable_lock and not use_aruco:
         print(
             f"两帧确认后锁框，角点相对初始位置偏移超过 {box_review.LOCK_MM:g} mm 或边缘失效时重找。R 手动重找。"
@@ -656,7 +658,7 @@ def live(
                     try:
                         cam = board_pose(read, intr, cam)
                         tracker = box_review.Tracker(use_aruco=use_aruco, enable_lock=enable_lock)
-                        msg = "板位更新成功，仅本次有效。移走板再摆白框。"
+                        msg = "板位更新成功，仅本次有效。移走板再摆投放框。"
                     except (ValueError, cv2.error) as exc:
                         msg = "未更新，请重试。" + str(exc)
                     print(msg, flush=True)
@@ -706,7 +708,7 @@ def main(argv=None):
     parser.add_argument("--output", type=Path, help="采集或复算的输出父目录")
     parser.add_argument("--board-mm", type=float, default=4.0, help="标定板厚度，默认 4 mm")
     parser.add_argument("--no-rim-lock", action="store_true", help="关闭只读锁框，按原逐帧流程作对照")
-    parser.add_argument("--aruco", action="store_true", help="实时或回放时启用可选白框双码 21、22")
+    parser.add_argument("--aruco", action="store_true", help="实时或回放时启用可选投放框双码 21、22")
     parser.add_argument(
         "--strict",
         action="store_true",
