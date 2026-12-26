@@ -152,6 +152,80 @@ def test_moving_gripper_does_not_latch() -> None:
         assert grip.contact_raw is None
 
 
+@pytest.mark.parametrize(
+    ("target", "position", "current", "load"),
+    [(1857, 1892, 48, -139), (1828, 1889, 128, -231), (1860, 1890, 40, -120)],
+)
+def test_teleop_sustained_resistance(target: int, position: int, current: int, load: int) -> None:
+    grip = GripperController(1739, 3196)
+    previous = target
+    for i in range(12):
+        previous = grip.command(
+            request=target, previous=previous, position=position, current=current, load=load, teleop_time=i / 60
+        )
+        if i < 11:
+            assert previous == target and grip.contact_raw is None
+    assert grip.contact_reason == "持续受阻" and grip.contact_raw == position
+    assert previous == position - 14
+    assert grip.command(request=1740, previous=previous, position=position, current=60, load=-140) == previous
+    assert grip.command(request=1755, previous=previous, position=position, current=60, load=-140) > position
+    assert grip.command(request=2200, previous=position + 15, position=position, current=0, load=0) == 2200
+    assert grip.contact_reason is None and grip.state == "自由跟随"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"current": 39},
+        {"load": -119},
+        {"load": 200},
+        {"position": 1829},
+        {"position": 1894},
+        {"request": 1802},
+        {"previous": 1880},
+        {"teleop_time": 0.0},
+        {"teleop_time": 1.0},
+        {"teleop_time": None},
+    ],
+)
+def test_stall_window_cannot_bridge_bad_feedback(change: dict[str, int | float | None]) -> None:
+    grip = GripperController(1739, 3196)
+    for i in range(17):
+        sample = dict(request=1800, previous=1800, position=1890, current=60, load=-140, teleop_time=i / 60)
+        if i == 6:
+            sample.update(change)
+        grip.command(**sample)
+        assert grip.contact_raw is None
+
+
+@pytest.mark.parametrize("mode", ["automatic", "fast", "slow", "drift", "release"])
+def test_stall_requires_steady_teleop_feedback(mode: str) -> None:
+    grip = GripperController(1739, 3196)
+    previous = 1800
+    for i in range(40):
+        request = 1800 + i if mode == "release" else 1800
+        previous = grip.command(
+            request=request,
+            previous=previous,
+            position=1950 - i if mode == "drift" else 1950,
+            current=60,
+            load=-140,
+            teleop_time=None if mode == "automatic" else i / {"fast": 100, "slow": 30}.get(mode, 60),
+        )
+        assert previous == request and grip.contact_raw is None
+
+
+def test_stall_samples_do_not_accelerate_fast_path() -> None:
+    grip = GripperController(1739, 3196)
+    for i in range(10):
+        grip.command(
+            request=1800, previous=1800, position=1890, current=60 if i < 6 else 230, load=-350, teleop_time=i / 60
+        )
+        if i < 9:
+            assert grip.contact_raw is None
+    assert grip.contact_reason == "快速接触"
+
+
 def test_sustained_current_relaxes_only_to_contact() -> None:
     grip = GripperController(1739, 3196)
     goal = 1747

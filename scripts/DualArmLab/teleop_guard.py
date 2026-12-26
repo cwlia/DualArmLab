@@ -9,11 +9,14 @@
 import fcntl
 import math
 import os
+import select
 import signal
 import subprocess
+import sys
 import tempfile
+import termios
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from types import FrameType
@@ -24,18 +27,17 @@ from lerobot.robots.so_follower import SO101Follower
 from lerobot.teleoperators.so_leader import SO101Leader
 
 if TYPE_CHECKING or __package__:
-    from .joints import joint_label, joint_values
+    from . import joint_ranges
+    from .joints import JOINTS, joint_label, joint_values
     from .motion_log import MotionLog
 else:
-    from joints import joint_label, joint_values
+    import joint_ranges
+    from joints import JOINTS, joint_label, joint_values
     from motion_log import MotionLog
 
 # 粗对齐只用于启动检查，不裁剪目标。
 START_DEGREES = 20.0
 START_GRIP_POINTS = 20.0
-# 只放宽主臂 J6 闭合端读数。其余 J6 端点仍取 1% 行程与 12 刻度中的较小值。
-LEADER_GRIP_CLOSE_MARGIN_PERCENT = 2
-GRIP_FEEDBACK_MARGIN = 12
 # 幻尔配套 LeRobot 纯遥操上限，独立于视频和数据集的帧率。
 MAX_FPS = 60
 MAX_SAMPLE_AGE_S = 0.2
@@ -50,12 +52,17 @@ class _PoseMismatchError(ValueError):
     """Only a start-pose difference may be retried during a read-only alignment check."""
 
 
+class _AlignmentTargetError(ValueError):
+    """主臂在自身行程内，从臂换算目标略超限。仅允许在未上力的对齐阶段等待。"""
+
+
 class PositionRangeError(ValueError):
     """保留同一帧的六轴原值，供卸力启动时检查腕部圈数。"""
 
-    def __init__(self, message: str, raw: dict[str, int]) -> None:
+    def __init__(self, message: str, raw: dict[str, int], *, follower: bool) -> None:
         super().__init__(message)
         self.raw = raw
+        self.follower = follower
 
 
 @contextmanager
@@ -89,7 +96,7 @@ def _check_calibration(bus: SerialMotorsBus, role: str) -> None:
         mode = MotorNormMode.RANGE_0_100 if name == "gripper" else MotorNormMode.DEGREES
         if motor.norm_mode != mode or cal.id != motor.id or cal.drive_mode != 0:
             raise ValueError(f"{role} {joint_label(name)} 单位、编号或方向不符")
-        if not 0 <= cal.range_min < cal.range_max < bus.resolution(motor.model):
+        if not joint_ranges.valid_endpoints(cal.range_min, cal.range_max, bus.resolution(motor.model) - 1):
             raise ValueError(f"{role} {joint_label(name)} 校准范围异常 {cal.range_min}–{cal.range_max}")
     if not bus.is_calibrated:
         raise ValueError(f"{role} 舵机与本地校准不一致")
@@ -142,33 +149,44 @@ def _check_mode(bus: SerialMotorsBus, role: str) -> None:
 
 
 def _position_feedback(
-    bus: SerialMotorsBus, *, follower: bool, trace: dict[str, object] | None = None
+    bus: SerialMotorsBus,
+    *,
+    follower: bool,
+    trace: dict[str, object] | None = None,
+    previous_leader: dict[str, int] | None = None,
 ) -> dict[str, int]:
     raw = _read(bus, "Present_Position")
     if trace is not None:
         trace["follower_raw" if follower else "leader_raw"] = raw
-    _check_position_ranges(bus, raw, follower=follower)
+    _check_position_ranges(bus, raw, follower=follower, previous_leader=previous_leader)
     return raw
 
 
-def _check_position_ranges(bus: SerialMotorsBus, raw: dict[str, int], *, follower: bool) -> None:
+def _check_position_ranges(
+    bus: SerialMotorsBus,
+    raw: dict[str, int],
+    *,
+    follower: bool,
+    previous_leader: dict[str, int] | None = None,
+) -> None:
     role = "从臂" if follower else "主臂"
     # 先查原始值。LeRobot 对百分比会截断，先归一化会掩盖夹爪越界。
     for name, pos in raw.items():
         c = bus.calibration[name]
-        low, high = c.range_min, c.range_max
-        if name == "gripper":
-            span = high - low
-            margin = min(GRIP_FEEDBACK_MARGIN, span // 100)
-            low -= margin if follower else span * LEADER_GRIP_CLOSE_MARGIN_PERCENT // 100
-            high += margin
-        low = max(0, low)
-        high = min(bus.resolution(bus.motors[name].model) - 1, high)
+        low, high = joint_ranges.feedback_bounds(
+            name, c.range_min, c.range_max, bus.resolution(bus.motors[name].model) - 1,
+            follower=follower,
+            leader_step=(
+                abs(pos - previous_leader[name])
+                if previous_leader is not None and name in joint_ranges.EDGE_JOINTS
+                else None
+            ),
+        )
         if not low <= pos <= high:
             message = f"{role} {joint_label(name)} 实际位置 {pos} 超出 {low}–{high}"
             if name == "gripper":
                 message += f"（含反馈容差，校准范围 {c.range_min}–{c.range_max}）"
-            raise PositionRangeError(message, raw)
+            raise PositionRangeError(message, raw, follower=follower)
 
 
 def _positions(
@@ -178,6 +196,7 @@ def _positions(
     torque: int,
     trace: dict[str, object] | None = None,
     startup_log: MotionLog | None = None,
+    previous_leader: dict[str, int] | None = None,
 ) -> dict[str, int]:
     role = "从臂" if follower else "主臂"
     read_status(bus, role, trace if follower else None)
@@ -188,7 +207,7 @@ def _positions(
     for name, value in states.items():
         if value != torque:
             raise ValueError(f"{role} {joint_label(name)} 的 Torque_Enable 为 {value}，预期 {torque}")
-    return _position_feedback(bus, follower=follower, trace=trace)
+    return _position_feedback(bus, follower=follower, trace=trace, previous_leader=previous_leader)
 
 
 def _units(bus: SerialMotorsBus, raw: dict[str, int]) -> dict[str, float]:
@@ -217,6 +236,100 @@ def _step_counts(bus: SerialMotorsBus, caps: float | dict[str, float] | None) ->
         # 向下取整，防止取整后实际发出的增量超出设置。
         steps[name] = math.floor(cap * scale)
     return steps
+
+
+def _target_counts(bus: SerialMotorsBus, desired: dict[str, float]) -> dict[str, int]:
+    converted = bus._unnormalize({m.id: desired[n] for n, m in bus.motors.items()})
+    return {n: converted[m.id] for n, m in bus.motors.items()}
+
+
+class _TeleopLimits:
+    """仅供手动跟随使用。短暂越界时冻结该轴，不把端点外的请求送入执行器。"""
+
+    def __init__(self) -> None:
+        self.since: dict[str, float] = {}
+
+    def check_deadline(self, now: float) -> None:
+        """Expired holds must fail before a late sample can clear them."""
+        for name, started in self.since.items():
+            if now >= started + joint_ranges.EDGE_TIMEOUT_S:
+                raise ValueError(f"{joint_label(name)} 持续越界，停止跟随")
+
+    def validate_write(self, goals: dict[str, int], previous: dict[str, int]) -> None:
+        """Never let a later limiter move a frozen joint or revive an expired hold."""
+        if self.since:
+            self.check_deadline(time.monotonic())
+        for name in self.since:
+            if goals[name] != previous[name]:
+                raise ValueError(f"{joint_label(name)} 端点保持与逐帧限步冲突，停止跟随")
+
+    def wait(self, next_cycle: float) -> None:
+        """Never deliberately sleep past the earliest joint deadline."""
+        wake = min(self.since.values()) + joint_ranges.EDGE_TIMEOUT_S if self.since else next_cycle
+        time.sleep(max(0.0, min(wake, next_cycle) - time.monotonic()))
+        if self.since:
+            self.check_deadline(time.monotonic())
+
+    def request(
+        self,
+        leader: SerialMotorsBus,
+        follower: SerialMotorsBus,
+        source: dict[str, int],
+        previous_source: dict[str, int] | None,
+        previous: dict[str, int],
+        current: dict[str, int],
+        trace: dict[str, object],
+        *,
+        sample_start: float | None = None,
+    ) -> dict[str, float]:
+        desired = _units(leader, source)
+        trace.update(leader=desired, action_requested=[desired[n] for n in JOINTS])
+        if previous_source is None:
+            return desired  # 首帧仍走执行器严格预检
+        requested = _target_counts(follower, desired)
+        now = time.monotonic()
+        self.check_deadline(now)
+        held: dict[str, int] = {}
+        for name in joint_ranges.EDGE_JOINTS:
+            src, dst = leader.calibration[name], follower.calibration[name]
+            pos, target = source[name], requested[name]
+            # 正值为距最近端点的余量，负值为超出量。
+            read_margin = joint_ranges.count_margin(pos, src.range_min, src.range_max)
+            target_margin = joint_ranges.count_margin(target, dst.range_min, dst.range_max)
+            clearance = min(read_margin, target_margin)
+            if clearance >= 0 and name not in self.since:
+                continue
+
+            label = joint_label(name)
+            trace["requested_raw"] = requested
+            if (
+                target_margin < -joint_ranges.TARGET_EDGE_COUNTS
+                or read_margin < -joint_ranges.LEADER_EDGE_COUNTS
+                or abs(pos - previous_source[name]) > joint_ranges.EDGE_STEP_COUNTS
+                or abs(previous[name] - current[name]) > joint_ranges.EDGE_LAG_COUNTS
+                or abs(previous[name] - target) > joint_ranges.EDGE_STEP_COUNTS + joint_ranges.TARGET_EDGE_COUNTS
+            ):
+                raise ValueError(f"{label} 目标 {target}，端点偏差过大或读数跳变，停止跟随")
+            if clearance >= joint_ranges.EDGE_RELEASE_COUNTS:
+                del self.since[name]
+                continue
+            if name not in self.since:
+                self.since[name] = now if sample_start is None else sample_start
+                print(f"{label} 短暂越界，暂用上次目标，请将主臂退回范围内。", flush=True)
+            held[name] = previous[name]
+
+        if not held:
+            return desired
+        trace["boundary_held_raw"] = held
+        bounded = desired.copy()
+        last = _units(follower, previous)
+        for name in held:
+            bounded[name] = last[name]
+        # LeRobot 角度转刻度使用 int 截断。禁止浮点往返误差使保持目标在多帧中漂移。
+        checked = _target_counts(follower, bounded)
+        if any(checked[n] != value for n, value in held.items()):
+            raise ValueError("端点保持目标换算不一致，停止跟随")
+        return bounded
 
 
 def _targets(
@@ -258,11 +371,11 @@ def convert_action(
         actual["gripper"] = (pos - grip.range_min) * 100 / (grip.range_max - grip.range_min)
         if display:
             print(f"从臂 J6 反馈 {pos} 在端点容差内，指令仍限制在 {grip.range_min}–{grip.range_max}。")
-    converted = follower._unnormalize({m.id: desired[n] for n, m in follower.motors.items()})
-    targets = {n: converted[m.id] for n, m in follower.motors.items()}
+    targets = _target_counts(follower, desired)
     if trace is not None:
         trace.update(follower=actual, target_raw=targets)
     errors = []
+    edge_targets = []
     mismatch = []
     if display:
         print(f"启动偏差上限  J1–J5 {START_DEGREES:g}°，J6 {START_GRIP_POINTS:g} 个百分点。")
@@ -280,12 +393,21 @@ def convert_action(
             mismatch.append(f"{joint_label(name)} {diff:+.2f}{' 个百分点' if name == 'gripper' else '°'}")
         if name == "wrist_roll" and abs(diff) > 180:
             errors.append(f"{joint_label(name)} 跨越单圈边界或差值超过半圈")
-        if not cal.range_min <= target <= cal.range_max:
-            errors.append(f"{joint_label(name)} 目标 {target} 超出 {cal.range_min}–{cal.range_max}")
+        if not joint_ranges.in_count_range(target, cal.range_min, cal.range_max):
+            detail = f"{joint_label(name)} 目标 {target} 超出 {cal.range_min}–{cal.range_max}"
+            if (
+                startup and name in joint_ranges.EDGE_JOINTS and type(target) is int
+                and joint_ranges.count_margin(target, cal.range_min, cal.range_max) >= -joint_ranges.TARGET_EDGE_COUNTS
+            ):
+                edge_targets.append(detail)
+            else:
+                errors.append(detail)
     if display:
         print("以上目标仅作换算，未发送给从臂。", flush=True)
     if errors:
         raise ValueError(" / ".join(errors))
+    if edge_targets:
+        raise _AlignmentTargetError(" / ".join(edge_targets))
     if mismatch:
         raise _PoseMismatchError("待对齐（主减从）  " + "  |  ".join(mismatch))
     return targets
@@ -325,7 +447,88 @@ def _preflight(
     return current, targets
 
 
-def _wait_for_alignment(leader: SerialMotorsBus, follower: SerialMotorsBus, steps: dict[str, int]) -> None:
+def _confirm_wrist_turns(detail: str) -> None:
+    """独立确认，不能复用开始录像时的 y，也不接受重定向或提前输入。"""
+    if not sys.stdin.isatty():
+        raise ValueError("J5 跨圈，需要现场交互确认")
+    fd = sys.stdin.fileno()
+    termios.tcflush(fd, termios.TCIFLUSH)
+    print("支撑好从臂，保持双臂静止。清圈复核后重新对齐，通过后会立即上力跟随。", flush=True)
+    print(f"仅清以下圈数。{detail}。30 秒内输入 TURN5 确认，其他输入取消 >", end=" ", flush=True)
+    # Ctrl+D 也会令终端可读。只收一次完整的回车行，读完后再核对截止时间。
+    deadline = time.monotonic() + 30
+    if (
+        not select.select([fd], [], [], 30)[0]
+        or os.read(fd, 4096) != b"TURN5\n"
+        or time.monotonic() >= deadline
+    ):
+        raise ValueError("未确认 J5 清圈，本次遥操取消")
+
+
+def _recover_wrist_turns(
+    leader: SerialMotorsBus,
+    follower: SerialMotorsBus,
+    error: PositionRangeError,
+    log: MotionLog,
+    video_ready: Callable[[], bool] | None,
+) -> None:
+    if TYPE_CHECKING or __package__:
+        from .wrist_turns import WristTurns
+    else:
+        from wrist_turns import WristTurns
+
+    # 首次预检依次读取主、从臂，主臂先越界时还没读到从臂。
+    pair = []
+    details = []
+    for is_follower, bus in ((False, leader), (True, follower)):
+        turns = WristTurns(follower=is_follower)
+        if error.follower == is_follower:
+            turns.inspect(bus, error, j5_only=True)
+            raw = error.raw
+        else:
+            try:
+                raw = _positions(bus, follower=is_follower, torque=0)
+            except PositionRangeError as other:
+                if not is_follower:
+                    raise  # 主臂首次读取正常，随后才越界，禁止扩展清圈范围。
+                turns.inspect(bus, other, j5_only=True)
+                raw = other.raw
+        expected = turns.planned(raw)
+        pair.append((turns, bus, expected))
+        if turns.offsets:
+            details.append(f"{turns.role} J5 实测 {raw['wrist_roll']}，单圈试算 {expected['wrist_roll']}")
+            log.event("wrist_turn_pending", role=turns.role, before_raw=raw, preview_raw=expected)
+
+    def check_pair() -> None:
+        for arm, device, _ in pair:
+            _check_calibration(device, arm.role)
+            if arm.offsets:
+                arm._check_support(device)
+        for arm, device, reference in pair:
+            actual = arm.planned(arm.read(device))
+            if any(abs(actual[name] - reference[name]) > 2 for name in JOINTS):
+                raise ValueError(f"确认清圈时{arm.role}发生移动，取消启动")
+        if video_ready is not None and not video_ready():
+            raise RuntimeError("双摄录制中断，取消启动")
+
+    check_pair()
+    detail = "、".join(details)
+    _confirm_wrist_turns(detail)
+    log.event("wrist_turn_confirmed", detail=detail)
+    for turns, bus, expected in pair:
+        if turns.offsets:
+            # 每侧下发前重新核对双臂。已复核的一侧清空 offsets，后续只接受真实单圈反馈。
+            turns.recover(bus, expected, log, before_reset=check_pair)
+    check_pair()
+
+
+def _wait_for_alignment(
+    leader: SerialMotorsBus,
+    follower: SerialMotorsBus,
+    steps: dict[str, int],
+    log: MotionLog | None = None,
+    video_ready: Callable[[], bool] | None = None,
+) -> None:
     print(
         f"自动跟随。请支撑好从臂，手离开从臂和夹口，只调整主臂。J1–J5 差 ≤{START_DEGREES:g}°，"
         f"J6 差 ≤{START_GRIP_POINTS:g} 个百分点。检查通过后原位上力并立即跟随，"
@@ -335,13 +538,25 @@ def _wait_for_alignment(leader: SerialMotorsBus, follower: SerialMotorsBus, step
     deadline = time.monotonic() + ALIGN_TIMEOUT_S
     previous: tuple[dict[str, int], dict[str, int]] | None = None
     last_sample = last_report = -math.inf
+    first_sample = True
     while time.monotonic() < deadline:
         try:
             sample = _preflight(leader, follower, display=False)
-        except _PoseMismatchError as exc:
+        except PositionRangeError as exc:
+            # 只在启动第一组反馈中允许一次独立确认。之后任何越界均直接停止。
+            if not first_sample or log is None:
+                raise
+            first_sample = False
+            _recover_wrist_turns(leader, follower, exc, log, video_ready)
+            deadline = time.monotonic() + ALIGN_TIMEOUT_S
+            continue
+        except (_PoseMismatchError, _AlignmentTargetError) as exc:
             now = time.monotonic()
             if previous is not None or now - last_report >= 2:
-                print(exc, flush=True)
+                message = str(exc)
+                if isinstance(exc, _AlignmentTargetError):
+                    message = "待对齐，未上力。请将主臂对应关节退回范围内，稳定对齐后将立即跟随。" + message
+                print(message, flush=True)
                 last_report = now
             previous = None
         else:
@@ -361,6 +576,7 @@ def _wait_for_alignment(leader: SerialMotorsBus, follower: SerialMotorsBus, step
                 return
             previous = sample
             last_sample = now
+        first_sample = False
         time.sleep(0.1)
     raise RuntimeError("对齐等待超时，未发送目标，未启动力矩")
 
@@ -396,7 +612,7 @@ def _write_goals(follower: SerialMotorsBus, goals: dict[str, int]) -> None:
     # 初始保持和每帧最终目标都需要通过校准范围检查，不使用反馈容差。
     for name, target in goals.items():
         cal = follower.calibration[name]
-        if not cal.range_min <= target <= cal.range_max:
+        if not joint_ranges.in_count_range(target, cal.range_min, cal.range_max):
             raise ValueError(f"从臂 {joint_label(name)} 指令 {target} 越界，已停止发送")
     follower.sync_write("Goal_Position", goals, normalize=False)
 
@@ -568,18 +784,31 @@ def _follow(
     current, _ = _preflight(leader, follower, display=False, startup_log=log)
     with _holding(follower, current, steps, teleop=True, log=log) as previous:
         arm = Executor(follower, previous, steps if clip else None, "teleoperate", log)
+        limits = _TeleopLimits()
+        previous_source: dict[str, int] | None = None
         if log is not None:
             log.event("following", hold_raw=previous)
         print("从臂已原位上力，开始跟随。Ctrl+C 停止并卸力。", flush=True)
         while True:
             start = time.monotonic()
             with arm.cycle(start) as trace:
-                source = _positions(leader, follower=False, torque=0, trace=trace)
+                source = _positions(
+                    leader, follower=False, torque=0, trace=trace, previous_leader=previous_source
+                )
                 obs = arm.get_observation(start, trace)
-                desired = _units(leader, source)
-                trace["leader"] = desired
-                arm.send_action(desired, obs, start, trace)
-            time.sleep(max(0.0, 1 / fps - (time.monotonic() - start)))
+                desired = limits.request(
+                    leader,
+                    follower,
+                    source,
+                    previous_source,
+                    arm.previous,
+                    obs.positions,
+                    trace,
+                    sample_start=start,
+                )
+                arm.send_action(desired, obs, start, trace, limits=limits)
+                previous_source = source
+            limits.wait(start + 1 / fps)
 
 
 def run_pair(
@@ -590,6 +819,7 @@ def run_pair(
     move: bool,
     watch: bool = False,
     log: MotionLog | None = None,
+    video_ready: Callable[[], bool] | None = None,
 ) -> None:
     """共用同一套预检逻辑。只读模式不配置电机，不切换力矩，也不打开摄像头。"""
     if not leader.config.use_degrees or not follower.config.use_degrees:
@@ -618,11 +848,15 @@ def run_pair(
                 log.event(
                     "alignment",
                     fps_cap=rate,
+                    # 保存采集当时的五轴行程，离线 FK 复核不依赖之后的本机标定。
+                    follower_ranges=joint_ranges.arm_snapshot(follow.calibration),
                     step_raw=steps if clip else None,
                     tracking_tolerance_raw={name: 2 * step for name, step in steps.items()} if clip else None,
                     stall_timeout_s=None,
                 )
-            _wait_for_alignment(lead, follow, steps)
+            _wait_for_alignment(lead, follow, steps, log, video_ready)
+            if video_ready is not None and not video_ready():
+                raise RuntimeError("双摄录制中断，取消上力")
             _follow(lead, follow, steps, rate, log, clip=clip)
             return
         if watch:

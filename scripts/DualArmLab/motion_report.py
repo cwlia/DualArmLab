@@ -287,6 +287,7 @@ class _Summary:
                     f"首次检测接触    第 {hit['seq']} 帧    {hit['time'][11:23]}    "
                     f"实测 {hit['j6_contact_raw']}    原请求 {hit['target_raw']['J6']}    "
                     f"保持目标 {hit['command_raw']['J6']}（刻度）"
+                    f"    判据 {hit.get('j6_contact_reason') or '未记录'}"
                 )
             lines += [
                 "",

@@ -138,7 +138,13 @@ class Executor:
         return Observation(state, current, currents, loads)
 
     def send_action(
-        self, desired: dict[str, float], obs: Observation, start: float, trace: dict[str, object]
+        self,
+        desired: dict[str, float],
+        obs: Observation,
+        start: float,
+        trace: dict[str, object],
+        *,
+        limits: guard._TeleopLimits | None = None,
     ) -> None:
         """反馈、J6 调节、限步、校准边界与写入集中在同一线程完成。"""
         current, previous = obs.positions, self.previous
@@ -152,6 +158,7 @@ class Executor:
             position=current["gripper"],
             current=obs.currents["gripper"],
             load=obs.loads["gripper"],
+            teleop_time=start if self.source == "teleoperate" else None,
         )
         # 接触证据矛盾时只给夹爪减压，其他关节不继续追踪下一条抓取请求。
         adjusted = previous.copy() if self.controller.state == "闭合受阻" else targets.copy()
@@ -159,6 +166,7 @@ class Executor:
         trace.update(
             j6_state=self.controller.state,
             j6_contact_raw=self.controller.contact_raw,
+            j6_contact_reason=self.controller.contact_reason,
             j6_relief_raw=self.controller.relief_raw,
         )
         if self.tracking is not None and self.steps:
@@ -177,6 +185,8 @@ class Executor:
         )
         write_start = time.monotonic()
         guard._fresh(start)
+        if limits is not None:
+            limits.validate_write(goals, previous)
         trace.update(write_attempted=True, t_write_ns=time.perf_counter_ns())
         guard._write_goals(self.bus, goals)
         trace.update(

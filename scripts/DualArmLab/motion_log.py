@@ -53,34 +53,51 @@ class MotionLog:
         self._queue: Queue[dict[str, object] | None] = Queue(maxsize=512)
         self._started = time.monotonic()
         self._previous: float | None = None
-        self.torque_release_verified: bool | None = None
         self._frames = 0
+        self._retry_frame: dict[str, object] | None = None
         self._dropped = 0
+        self.torque_release_verified: bool | None = None
         self._error: Exception | None = None
 
-    def event(self, event: str, **fields: object) -> None:
+    def _row(self, event: str, **fields: object) -> dict[str, object]:
         """Timestamp in the producer, not when the writer eventually runs."""
-        row = {
+        return {
             "time": datetime.now().astimezone().isoformat(timespec="milliseconds"),
             "elapsed_ms": round((time.monotonic() - self._started) * 1000, 3),
             "event": event,
             **fields,
         }
+
+    def event(self, event: str, **fields: object) -> None:
+        row = self._row(event, **fields)
         try:
-            # Only the final reason may wait for space, after releasing both buses.
+            # The control loop must never wait for queue space.
             self._queue.put(row, block=event == "stop")
         except Full:
             self._dropped += 1
 
     def frame(self, start: float, data: dict[str, object]) -> None:
         """Record one control cycle, including attempts rejected before writing."""
-        self._frames += 1
-        dt = None if self._previous is None else round((start - self._previous) * 1000, 3)
-        self._previous = start
-        self.event("frame", seq=self._frames, dt_ms=dt, **data)
+        seq = self._frames + 1
+        previous = self._previous
+        try:
+            dt = None if previous is None else round((start - previous) * 1000, 3)
+            self._frames = seq
+            self._previous = start
+            self.event("frame", seq=seq, dt_ms=dt, **data)
+        except KeyboardInterrupt:
+            # Ctrl+C may arrive on either side of Queue.put. Preserve only this
+            # cycle's actual trace. Defer any blocking enqueue until after cleanup.
+            self._frames = seq
+            dt = None if previous is None else round((start - previous) * 1000, 3)
+            self._retry_frame = self._row("frame", seq=seq, dt_ms=dt, **data)
+            raise
 
     def _write(self, stream: TextIO) -> None:
+        last_seq = None
         while (row := self._queue.get()) is not None:
+            if row is self._retry_frame and row["seq"] == last_seq:
+                continue
             if self._error is not None:
                 continue
             try:
@@ -88,6 +105,8 @@ class MotionLog:
                     if isinstance(values, dict):
                         row[key] = {joint_label(n): round(v, 5) for n, v in values.items()}
                 stream.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
+                if row["event"] == "frame":
+                    last_seq = row["seq"]
             except Exception as exc:
                 # Keep draining even on a full disk. Never interrupt torque cleanup.
                 self._error = exc
@@ -115,6 +134,8 @@ class MotionLog:
                 reason = f"{type(exc).__name__} {exc}".strip()
                 raise
             finally:
+                if self._retry_frame is not None:
+                    self._queue.put(self._retry_frame)
                 self.event(
                     "stop",
                     reason=reason,

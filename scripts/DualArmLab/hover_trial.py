@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING
 import cv2
 import numpy as np
 
-from . import hover, pose
+from . import hover, joint_ranges, pose
 from .calibration import visual
 from .calibration.core import digest, stamp
 from .geometry import numbers
@@ -56,7 +56,7 @@ class ServoFK(JawFK):
         self.limits = {n: np.array([low[n], high[n]]) for n in pose.ARM_JOINTS}
         jaw = bus.calibration["gripper"]
         resolution = bus.resolution(bus.motors["gripper"].model)
-        self.jaw_travel_deg = (jaw.range_max - jaw.range_min) * 360 / (resolution - 1)
+        self.jaw_travel_deg = joint_ranges.travel_degrees(jaw.range_min, jaw.range_max, resolution - 1)
 
 
 class ServoArm(Arm):
