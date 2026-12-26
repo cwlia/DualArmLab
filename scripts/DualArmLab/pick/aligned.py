@@ -20,6 +20,7 @@ from ..interface import (
     read_json,
 )
 from ..teleop_guard import MAX_SAMPLE_AGE_S
+from .orientation import GraspWindow
 from .policy import ACT
 
 if TYPE_CHECKING:
@@ -118,6 +119,7 @@ class AlignedDriver(ACT):
     def __init__(self, network: Network, worker: ThreadPoolExecutor, spec: dict) -> None:
         super().__init__(network, worker)
         self.spec = spec
+        self.window: GraspWindow | None = None
         self.arm: ServoArm | None = None
         self.origin: np.ndarray | None = None
         self.table = float(spec["observation_table_mm"])
@@ -210,6 +212,8 @@ class AlignedDriver(ACT):
                 geometry[5] = q[5]
             low = min(arm.forward(q)[:, 2].min(), arm.forward(geometry)[:, 2].min())
             v[2] = max(v[2], -max(0.0, low - self.guard_table - 4.0))
+        if self.window is not None:
+            self.window.constrain(arm, obs, previous, centre, v)
         seed[4] += v[4]
         raw = arm.solve(seed, centre + v[:3], sum(previous[1:4]) + v[3])
         delta = raw[:5] - previous[:5]

@@ -25,7 +25,7 @@ def link_panel(page):
         '<div class=tab>',
         '<a id="autoPick" href="/auto" style="display:flex;justify-content:space-between;'
         'align-items:center;padding:11px 14px;color:white;background:#08796a;border-radius:8px;'
-        'font-size:14px;font-weight:600;text-decoration:none">自动抓取<span>单块取放　→</span></a>'
+        'font-size:14px;font-weight:600;text-decoration:none">自动抓取<span>1–4 块取放　→</span></a>'
         '<div class=tab>', 1,
     )
 

@@ -137,8 +137,11 @@ def check_camera(
     until: Until,
     *,
     rim_samples: list[list[list[float]] | None] | None = None,
+    act_slots: bool = False,
 ) -> Scene:
-    return observe(camera, fresh_frames(cameras), rim_height, until=until, rim_samples=rim_samples)
+    return observe(
+        camera, fresh_frames(cameras), rim_height, until=until, rim_samples=rim_samples, act_slots=act_slots
+    )
 
 
 class JointResponse:
@@ -204,12 +207,14 @@ class Live:
         *,
         scripted: bool = False,
         validating: bool = False,
+        act_slots: bool = False,
         panel: Panel | None = None,
         confirm_pick: bool = False,
     ) -> None:
         self.panel = panel
         self.confirm_pick = confirm_pick
         self.validating = validating
+        self.act_slots = act_slots
         self.arm = arm
         self.planner = planner
         self.camera = camera
@@ -260,6 +265,7 @@ class Live:
                 "verified": "验抓通过，复核盒沿",
                 "release_authorized": "释放区检查通过",
                 "placed": "方块入盒复核通过",
+                "placement_unverified": "入盒待核对，本次不计成功",
             }.get(name)
             if message:
                 _notify(self.panel, "running", message, name)
@@ -389,7 +395,9 @@ class Live:
                     self.rim_height,
                 )[0]
             )
-        return self.compute(lambda: check_camera(self.cameras, self.camera, self.rim_height, until))
+        return self.compute(
+            lambda: check_camera(self.cameras, self.camera, self.rim_height, until, act_slots=self.act_slots)
+        )
 
     def _ask(self, prompt: str, word: str) -> bool:
         termios.tcflush(sys.stdin, termios.TCIFLUSH)
@@ -460,13 +468,20 @@ def execute(
     """到此已预览。再次检查关节、相机、目标和执行口令，之后才允许写入。"""
     if panel is not None:
         _check(panel)
-        if not options.refine_s or options.until not in ("hover", "place") or options.blocks != 1 or options.retries:
-            raise ValueError("自动抓取面板仅允许单块闭环悬停或单次完整取放")
+        if (
+            not options.refine_s or options.until not in ("hover", "place") or options.retries
+            or (options.blocks != 1 and not options.act_slots)
+        ):
+            raise ValueError("自动抓取面板仅允许闭环悬停、单块取放或显式 ACT 空位取放")
         if turns is not None and turns.offsets:
             raise ValueError("从臂存在跨圈，面板不执行清圈")
     options.check_driver(driver, planner)
     if not sys.stdin.isatty() or trial.setup.camera.intrinsics.source != "real":
         raise ValueError("需要现场交互终端及实机主摄标定")
+    if options.act_slots != (type(scene) is validation.SlotScene):
+        raise ValueError("预检与执行的 ACT 空位模式不一致")
+    if options.act_slots and policy_path is None:
+        raise ValueError("ACT 空位取放缺少策略路径")
     validating = isinstance(scene, validation.ValidationScene)
     if validating and (
         driver.name != "scripted" or options.until != "place" or policy_path or options.refine_s or panel is not None
@@ -479,7 +494,10 @@ def execute(
     requests = [action_request(q.tolist()) for path in route.paths for q in path.q]
     executor._check_sequence(bus, requests, raw, tracking=tracking)
     print("本次使用本机接触对照，未完成正式精度验收。核对预览和方块位置，空爪、净空、手已移开。")
-    if options.refined_grasp:
+    if options.act_slots:
+        print(f"空位取放 {options.blocks} 块。每次到 S 须确认 PICK，未确认入盒只记待核对。")
+        print("相机不能测量堆高。仅在物块低于盒沿且全程看护时确认。")
+    elif options.refined_grasp:
         print("单块闭环到 S，收敛后增量 ACT 接管至 H。未收敛即停止，不补抓。")
     if options.until == "place":
         print("本轮一次完成抓取、搬运、下降放块、撤离、回起点和入框复核。请确认盒子和投放点正确。")
@@ -518,6 +536,10 @@ def execute(
             except validation.RimNotReadyError as exc:
                 # 不能拿旧口令一直等到未来某个时刻突然上力。回到只读初检并重新确认。
                 raise validation.RimRepreviewError(str(exc)) from exc
+        elif options.act_slots:
+            fresh = check_camera(
+                cameras, trial.setup.camera, rim_height, options.until, rim_samples=samples, act_slots=True
+            )
         else:
             fresh = check_camera(cameras, trial.setup.camera, rim_height, options.until, rim_samples=samples)
         if validating and scene.rim is not None and fresh.rim is not None:
@@ -581,8 +603,9 @@ def execute(
                 folder,
                 scripted=driver.name == "scripted",
                 validating=validating,
+                act_slots=options.act_slots,
                 panel=panel,
-                confirm_pick=panel is not None and options.refined_grasp,
+                confirm_pick=options.act_slots or (panel is not None and options.refined_grasp),
             )
             task = Task(station, planner, driver, options)
             try:

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal
 
 import numpy as np
@@ -11,8 +11,9 @@ import numpy as np
 from ..hover_trial import TABLE_Z, TRIAL_GAP_MM
 from ..hover_vision import SIDE_MM, Cube
 from ..interface import FPS
-from .scene import MIN_GAP, Scene, distance
-from .validation import ValidationScene
+from .orientation import check_yaws, turn_at_s
+from .scene import MIN_GAP, Scene, match
+from .validation import SlotScene
 
 if TYPE_CHECKING:
     from ..hover_plan import Arm
@@ -26,7 +27,7 @@ OPEN = 20.0
 GRIP = 10.0
 
 
-def check_drop_height(tips: np.ndarray, scene: ValidationScene) -> None:
+def check_drop_height(tips: np.ndarray, scene: SlotScene) -> None:
     """只做几何估算。按框沿和两层平放方块的较高者留余量，单目图像不能证明堆高。"""
     if scene.rim is None or not np.isfinite(tips).all() or not np.isfinite(scene.rim.height_mm):
         raise ValueError("验证下降缺少有效框高或指尖位置")
@@ -61,6 +62,7 @@ class Route:
     place: list[Path]
     slot: np.ndarray | None
     j3_offset_deg: float
+    turn_frames: int = 0
 
     @property
     def paths(self) -> list[Path]:
@@ -76,13 +78,30 @@ class Transfer:
     commands: list[Path]
 
 
+def _gap(scene: Scene, target: Cube, xy: np.ndarray) -> float:
+    """在指定观测中排除同一目标，检查预定中心或复拍中心的张爪空间。"""
+    nearest = min(
+        (np.linalg.norm(xy - c.top_mm[:2]) for c in scene.outside if c is not target), default=math.inf
+    )
+    return float(min(nearest, -scene.rim_clearance(xy), scene.obstacle_gap(xy)))
+
+
+def _check_slot(scene: Scene, slot: np.ndarray) -> None:
+    if not scene.rim or any(r.clearance(slot) < 20 for r in scene.rims):
+        raise ValueError("框口内无有效释放点")
+    if isinstance(scene, SlotScene):
+        if not scene.safe_slot(slot):
+            raise ValueError("预定落点净空不足，缺少可信空位或距框边过近")
+    elif any(np.linalg.norm(c.top_mm[:2] - slot) < 31 for c in scene.inside):
+        raise ValueError("投放点已被占用")
+
+
 def rank(scene: Scene, start_xy: np.ndarray) -> list[tuple[Cube, float, float]]:
     """隔离度、拟合误差、离底座转轴的距离和搬运距离。最后还须通过全路径 IK。"""
     order = []
     for c in scene.outside:
         xy = c.top_mm[:2]
-        space = min((distance(c, b) for b in scene.outside if b is not c), default=math.inf)
-        space = min(space, -scene.rim_clearance(xy), scene.obstacle_gap(xy))
+        space = _gap(scene, c, xy)
         radial = np.linalg.norm(xy - [38.8353, 0])
         cost = np.linalg.norm(xy - start_xy)
         if scene.rim is not None:
@@ -141,7 +160,7 @@ class Planner:
             if len(path.q) > 1:
                 self.arm.check_speed(path.q, tips.mean(axis=1))
             low = tips[:, :, 2].min(axis=1) - TABLE_Z
-            if isinstance(scene, ValidationScene) and path.phase == "lower":
+            if isinstance(scene, SlotScene) and path.phase == "lower":
                 check_drop_height(tips, scene)
             xy = tips[:, :, :2]
             if path.phase != "ready" and low.min() < 5:
@@ -183,29 +202,39 @@ class Planner:
         raise ValueError(f"无法到达 S。{reason}")
 
     def recheck(self, scene: Scene, fresh: Scene, route: Route, until: Until) -> Scene:
-        """投放复核框位。悬停和抓取只按已见框沿复核张爪空间和整段路线。"""
+        """复拍只能核准或否决原路线。两次定位各自允许的误差不能叠加侵占张爪空间。"""
+        if type(scene) is not type(fresh):
+            raise ValueError("复拍模式与预检模式不一致")
+        if until != "place":
+            scene, fresh = scene.share_obstacle(fresh)
+            combined = scene
+            aligned = scene.check(fresh, until=until)
+        elif isinstance(scene, SlotScene) and isinstance(fresh, SlotScene):
+            combined = scene.recheck(fresh, route)
+            aligned = match(scene.outside, fresh.outside)
+        else:
+            aligned = scene.check(fresh)
+            combined = replace(fresh, outside=scene.outside, extra_rims=fresh.extra_rims + scene.rims)
         if until == "place":
-            if isinstance(scene, ValidationScene):
-                if not isinstance(fresh, ValidationScene):
-                    raise ValueError("复拍模式与验证模式不一致")
-                combined = scene.recheck(fresh, route)
-                self.check(route.paths, combined, route.target)
-                return combined
-            scene.check(fresh)
-            return scene
-        scene, fresh = scene.share_obstacle(fresh)
-        aligned = scene.check(fresh, until=until)
-        # 新出现的框沿可能已把原目标划进框内。先检查，再按原目标索引关联。
-        if -scene.rim_clearance(route.target.top_mm) < MIN_GAP:
+            combined = replace(combined, self_occlusions=scene.self_occlusions + fresh.self_occlusions)
+        if not any(c is route.target for c in scene.outside):
             raise ValueError("复拍发现目标在框内或距框边过近，张爪空间不足")
         target = aligned[scene.number(route.target) - 1]
-        if -scene.rim_clearance(target.top_mm) < MIN_GAP:
-            raise ValueError("复拍目标距框边过近，张爪空间不足")
-        if min(scene.obstacle_gap(route.target.top_mm), fresh.obstacle_gap(target.top_mm)) < MIN_GAP:
-            raise ValueError("复拍发现未确认的框外障碍物，张爪空间不足")
-        if scene.rim is not None or scene.exclusions:
-            self.check(route.paths, scene, route.target)
-        return scene
+        if type(scene) is SlotScene:
+            check_yaws(route.target.yaw_deg, target.yaw_deg)
+        for view, locked in ((scene, route.target), (fresh, target)):
+            for centre in (route.target, target):
+                gap = _gap(view, locked, centre.top_mm[:2])
+                if gap < MIN_GAP:
+                    raise ValueError(f"复拍张爪空间不足，最小间距 {gap:.1f} mm，需要 {MIN_GAP:g} mm")
+        if until == "place":
+            if route.slot is None:
+                raise ValueError("复拍缺少预定的投放点")
+            _check_slot(combined, route.slot)
+        # 路线仍锁定原目标对象，邻块按复拍位置更新。原图和复拍的框沿、遮挡一并保留。
+        combined = replace(combined, outside=tuple(route.target if c is target else c for c in aligned))
+        self.check(route.paths, combined, route.target)
+        return combined
 
     def pick(self, start: np.ndarray, target: Cube) -> list[Path]:
         """几何替身。对准下降，补偿单侧活动指闭合时的中点位移，再直抬。"""
@@ -235,14 +264,7 @@ class Planner:
     def place(self, start: np.ndarray, scene: Scene, target: Cube, slot: np.ndarray) -> list[Path]:
         """从 H 交接点出发。下降至框沿上方再张爪，避免未知框底高度的碰撞。"""
         scene.require_resolved()
-        if not scene.rim or scene.rim.clearance(slot) < 20:
-            raise ValueError("框口内无有效释放点")
-        if isinstance(scene, ValidationScene) and not scene.safe_slot(slot):
-            raise ValueError("验证落点缺少可信空位或距框边过近")
-        if not isinstance(scene, ValidationScene) and any(
-            np.linalg.norm(c.top_mm[:2] - slot) < 31 for c in scene.inside
-        ):
-            raise ValueError("投放点已被占用")
+        _check_slot(scene, slot)
         carry = self._line(start, np.r_[slot, TRANSFER_Z], (78, 74, 70, 66, 62))
         drop_z = TABLE_Z + scene.rim.height_mm + 18
         down = self._line(carry[-1], np.r_[slot, drop_z], (82, 78, 74, 70, 66, 62))
@@ -284,7 +306,7 @@ class Planner:
         """从实测持物姿态重规划。先试预览位置，补偿后任一段不可用就换同框空位。"""
         if scene.rim is None or route.slot is None:
             raise ValueError("缺少已确认的白框或投放点")
-        if isinstance(scene, ValidationScene):
+        if isinstance(scene, SlotScene):
             slots = scene.slots(self.arm.forward(pose).mean(axis=0)[:2])
             if scene.safe_slot(route.slot):
                 slots = [route.slot] + [p for p in slots if not np.allclose(p, route.slot)]
@@ -315,11 +337,16 @@ class Planner:
         contact_z: float | None,
     ) -> Route:
         approach = self.approach(state, target, contact_z)
+        turn_frames = 0
+        if type(scene) is SlotScene:
+            turn = turn_at_s(self.arm, approach[-1].end, target)
+            turn_frames = len(turn) - 1
+            approach[-1] = Path("S", np.vstack((approach[-1].q, turn[1:])))
         pick = [] if until == "hover" else self.pick(approach[-1].end, target)
         self.check(approach + pick, scene, target)
         if until != "place":
             return Route(target, score, approach, pick, [], None, self.arm.offset)
-        if isinstance(scene, ValidationScene):
+        if isinstance(scene, SlotScene):
             slots = scene.slots(target.top_mm[:2])
         elif len(scene.outside) > 1 or scene.inside:
             slots = sorted(slots, key=lambda p: np.linalg.norm(p - target.top_mm[:2]))
@@ -327,7 +354,7 @@ class Planner:
         for slot in slots:
             try:
                 place = self.place(pick[-1].end, scene, target, slot)
-                return Route(target, score, approach, pick, place, slot, self.arm.offset)
+                return Route(target, score, approach, pick, place, slot, self.arm.offset, turn_frames)
             except ValueError as exc:
                 reason = str(exc)
         raise ValueError(f"无法完成放置或撤离。{reason}")

@@ -48,7 +48,9 @@ def _selection(
 ) -> Scene:
     """正式识别失败时，给选块页留下一张诊断图。估计值不进入规划。"""
     try:
-        scene = observe(camera, frames, height, snapshot=snapshot, until=options.until)
+        scene = observe(
+            camera, frames, height, snapshot=snapshot, until=options.until, act_slots=options.act_slots
+        )
         if options.until == "place":
             if scene.rim is None:
                 raise ValueError("未定位到白框，请露出框口四边")
@@ -154,6 +156,11 @@ def _preview(
             corner_mm=validation.CORNER_MM,
             candidate_slots_mm=[p.tolist() for p in scene.slots()],
         )
+    elif isinstance(scene, validation.SlotScene):
+        preview.update(
+            act_slots=True, count_reliable=scene.count_reliable, rim_colour="blue" if scene.rim.blue else "white"
+        )
+    if isinstance(scene, validation.SlotScene):
         image = scene.show_area(image, camera)
     slot = None
     rejected: dict[int, str] = {}
@@ -167,6 +174,7 @@ def _preview(
             selected_id=scene.number(route.target),
             selected_px=route.target.pixel.tolist(),
             target_mm=route.target.top_mm.tolist(),
+            target_yaw_deg=route.target.yaw_deg,
             release_xy_mm=route.slot.tolist() if route.slot is not None else None,
             segments=[
                 {"phase": p.phase, "frames": len(p.q), "end_geometry": p.end.tolist()} for p in route.paths
@@ -176,7 +184,7 @@ def _preview(
             f"锁定 #{scene.number(route.target)} 顶心像素 {route.target.pixel.round(1)}，张爪 {planner.opening:g}%。"
             f"首块参考路线 {' → '.join(p.phase for p in route.paths)}。"
         )
-        if isinstance(scene, validation.ValidationScene):
+        if isinstance(scene, validation.SlotScene):
             ranked = scene.ranked_slots(route.target.top_mm[:2])
             preview["candidate_slots_mm"] = [p.tolist() for p, _ in ranked]
             preview["candidate_slot_scores"] = [score for _, score in ranked]
@@ -377,6 +385,8 @@ def _hardware(
                 from .aligned import load_aligned
 
                 aligned = load_aligned(args.policy.expanduser().resolve(), args.device, worker)
+                if options.act_slots and ("frame_shift_mm" in aligned.spec or "controller_table_mm" in aligned.spec):
+                    raise ValueError("空位取放要求原版 0704 模型")
                 driver = aligned
             else:
                 engine = _engine(args, stack)
@@ -496,6 +506,9 @@ def run(args: Namespace) -> None:
     if args.mode == "evaluate":
         _evaluate(args, _output(args))
         return
+    act_slots = getattr(args, "act_slots", False)
+    if act_slots and (args.validation or args.mode not in ("preview", "run") or getattr(args, "scripted", False)):
+        raise ValueError("ACT 空位取放不能与脚本或标定验证模式混用")
     if args.validation:
         if getattr(args, "refine_s", False):
             raise ValueError("--validation 不能与 --refine-s 同时使用")
@@ -509,7 +522,8 @@ def run(args: Namespace) -> None:
         getattr(args, "blocks", 1),
         getattr(args, "retries", 0),
         getattr(args, "seconds", 25),
-        refine_s=getattr(args, "refine_s", False),
+        refine_s=act_slots or getattr(args, "refine_s", False),
+        act_slots=act_slots,
     )
     if args.speed is None:
         args.speed = 1.0 if options.refined_grasp or getattr(args, "policy", None) else 2.0

@@ -18,6 +18,8 @@ LOGS = HOME / "dualarmlab-logs/pick-panel"
 WORKER = Path(__file__).with_name("auto_worker.py")
 IMAGES = ("top", "wrist", "selection")
 TIMEOUT = 8.0
+SLOT_SCANS = {f"scan_slots_{n}": n for n in range(1, 5)}
+SLOT_PLACES = {f"place_slots_{n}": n for n in range(1, 5)}
 
 
 def write(path: Path, data: dict | bytes) -> None:
@@ -90,7 +92,7 @@ class AutoControl:
             elif not self.enabled or not CONFIG.is_file():
                 data.update(detail="本机未配置自动抓取工位")
             else:
-                data.update(can=["open"])
+                data.update(can=["open", "open_slots"])
             return data
         root = self.folder
         if heartbeat:
@@ -120,9 +122,11 @@ class AutoControl:
                     folder=info.get("folder") or str(self.logs))
         if not info.get("done"):
             if state in ("ready", "error", "preview"):
-                data["can"] = ["scan", "close"]
+                data["can"] = ["scan", "close", *SLOT_SCANS]
                 if state == "ready" and images.get("selection") and images.get("top") and images.get("wrist"):
-                    data["can"] += [m for m in info.get("modes", []) if m in ("hover", "place")]
+                    modes = info.get("modes", [])
+                    if modes in (["hover"], ["hover", "place"]) or any(modes == [m] for m in SLOT_PLACES):
+                        data["can"] += modes
             elif state in ("starting", "scanning", "confirm", "running"):
                 data["can"] = ["stop"]
         return data
@@ -135,11 +139,13 @@ class AutoControl:
             return data
         if action not in data["can"]:
             raise ValueError("当前状态不允许此操作，请查看现场终端")
-        if action == "open":
+        if action in ("open", "open_slots"):
             self.runtime = tempfile.TemporaryDirectory(prefix="dualarm-pick-")
             self.folder = Path(self.runtime.name)
             self.session = secrets.token_hex(12)
             (self.folder / "heartbeat").touch()
+            if action == "open_slots":
+                (self.folder / "manual_scan").touch()
             self.child = subprocess.Popen(
                 ["gnome-terminal", "--wait", "--title=DualArmLab · 自动抓取 · 现场确认", "--",
                  sys.executable, "-B", "-u", str(WORKER), str(self.folder)],

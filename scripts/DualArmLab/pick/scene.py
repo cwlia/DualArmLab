@@ -11,7 +11,7 @@ import numpy as np
 
 from ..calibration import live_xyz, positions
 from ..calibration.preview_text import _cjk_font, _lines
-from ..hover_vision import DEFAULT_FIT_PX, FRAMES, SIDE_MM, Cube, candidates
+from ..hover_vision import DEFAULT_FIT_PX, FRAMES, SIDE_MM, Cube, candidates, stable_yaw
 from . import interior
 from .self_parts import self_boxes
 
@@ -371,11 +371,14 @@ def observe(
     until: Until = "place",
     rim_samples: list[list[list[float]] | None] | None = None,
     validation: bool = False,
+    act_slots: bool = False,
     validation_guide: Rim | None = None,
 ) -> Scene:
     """六帧都要确认方块。仅投放要求连续确认框口，单张历史照片只供复盘。"""
     if len(frames) != (1 if snapshot else FRAMES):
         raise ValueError(f"选块需要 {FRAMES} 帧主摄原图")
+    if act_slots and (validation or until != "place"):
+        raise ValueError("ACT 空位模式只支持正式取放")
     if validation:
         from .validation_rim import series
 
@@ -397,7 +400,8 @@ def observe(
     if rim_samples is not None:
         rim_samples.extend(r.xy.tolist() if r is not None else None for r in samples)
     return assemble(
-        camera, frames, groups, [r for r in samples if r is not None], until, validation=validation
+        camera, frames, groups, [r for r in samples if r is not None], until,
+        validation=validation, act_slots=act_slots,
     )
 
 
@@ -534,9 +538,11 @@ def placement_scene(camera, frames, groups, rims):
     return observed
 
 
-def assemble(camera, frames, groups, rims, until, *, inside_only=False, validation=False):
+def assemble(camera, frames, groups, rims, until, *, inside_only=False, validation=False, act_slots=False):
     """在副本中补检与匹配，避免一个检查的结果污染另一个。"""
     groups = [list(group) for group in groups]
+    if act_slots and (validation or inside_only or until != "place" or not rims):
+        raise ValueError("ACT 空位取放需要完整盒口和框外目标检测")
     if validation:
         from .validation import RimNotReadyError, check_burst
 
@@ -569,17 +575,17 @@ def assemble(camera, frames, groups, rims, until, *, inside_only=False, validati
                     rim,
                     group,
                     inside_only=inside_only,
-                    outside_only=validation,
+                    outside_only=validation or act_slots,
                     outside_fit_px=VALIDATION_OUTSIDE_FIT_PX if validation else DEFAULT_FIT_PX,
                 )
                 group.extend(more)
             boxes.update(rejected)
-            if not validation:
+            if not validation and not act_slots:
                 extra, unknown = interior.inspect(camera, frame, rim, group)
                 group.extend(extra)
                 warnings.append(unknown)
-                if rejected:
-                    components.append(self_boxes(frame, set(rejected)))
+            if not validation and rejected:
+                components.append(self_boxes(frame, set(rejected)))
     if not inside_only and (until != "place" or not rims):
         for frame, group in zip(frames, groups, strict=True):
             boxes.update(outside_obstacles(frame, group, rims))
@@ -596,6 +602,11 @@ def assemble(camera, frames, groups, rims, until, *, inside_only=False, validati
             confirmed = set.union(*components)
     obstacles = _footprints(camera, boxes - confirmed)
     occlusions = _footprints(camera, confirmed)
+    if act_slots:
+        from .validation import build_scene
+
+        slots = build_scene(camera, frames, groups, rims, obstacles, act_slots=True)
+        return replace(slots, self_occlusions=occlusions)
     unresolved = interior.summarize(warnings)
     cubes = stable_cubes(groups)
     scene = Scene.classify(cubes, rims[:1] if until == "place" else rims)
@@ -614,6 +625,7 @@ def stable_cubes(groups: Sequence[Sequence[Cube]]) -> tuple[Cube, ...]:
                 np.median([c.top_mm for c in hits], axis=0),
                 np.median([c.pixel for c in hits], axis=0),
                 max(c.fit_px for c in hits),
+                stable_yaw(hits),
             )
         )
     return tuple(cubes)

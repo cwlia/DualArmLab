@@ -11,13 +11,14 @@ import numpy as np
 from .interface import IMAGE_SHAPE
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Iterable, Sequence
 
     from .vision_calibration import TopCalibration
 
 SIDE_MM = 20.0
 FRAMES = 6
 DEFAULT_FIT_PX = 1.25
+MAX_YAW_SPREAD_DEG = 5.0
 _ANGLES = np.deg2rad(np.arange(0, 360, 5))
 _NORMALS = np.stack([np.cos(_ANGLES), np.sin(_ANGLES)])
 
@@ -27,6 +28,26 @@ class Cube:
     top_mm: np.ndarray
     pixel: np.ndarray
     fit_px: float
+    # 底座 XY 平面的一条边相对 +X 的角度，模 90°。缺少可信方向时仍可用于位置检查。
+    yaw_deg: float | None = None
+
+
+def square_yaw(deg: float) -> float:
+    """将方块边方向或两个方向的差值折回 [-45°, 45°)。"""
+    return float((deg + 45.0) % 90.0 - 45.0)
+
+
+def stable_yaw(hits: Sequence[Cube]) -> float | None:
+    """六帧必须都有方向。先按首帧展开，避免 +44° 和 −44° 的中值落到零。"""
+    if len(hits) != FRAMES:
+        return None
+    angles = np.asarray([c.yaw_deg for c in hits], dtype=float)
+    if not np.isfinite(angles).all():
+        return None
+    offsets = [square_yaw(v - angles[0]) for v in angles]
+    if np.ptp(offsets) > MAX_YAW_SPREAD_DEG:
+        return None
+    return square_yaw(angles[0] + np.median(offsets))
 
 
 def _fit(
@@ -72,7 +93,9 @@ def _fit(
     if not (error < max_fit_px and area > 0 and 0.75 < cv2.contourArea(contour) / area < 1.08):
         return None
     top = np.array([*xy, table_z + SIDE_MM])
-    return Cube(top, project(top)[0], error)
+    # angles 已更新为下一轮的搜索网格，保留最终轮廓在基座系的真实边方向。
+    dx, dy = outline[1, :2] - outline[0, :2]
+    return Cube(top, project(top)[0], error, square_yaw(np.degrees(np.arctan2(dy, dx))))
 
 
 def candidates(
@@ -159,4 +182,5 @@ def locate(camera: TopCalibration, frames: Iterable[np.ndarray]) -> Cube:
         np.median(points, axis=0),
         np.median([item.pixel for item in hits], axis=0),
         max(item.fit_px for item in hits),
+        stable_yaw(hits),
     )
