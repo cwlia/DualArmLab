@@ -122,7 +122,7 @@ def make_auto_server():
     server.auto_page = (HERE / "auto.html").read_text().replace("__KEY__", server.key).replace(
         "返回实机采集", "返回数字孪生"
     ).encode()
-    page = live.PAGE.read_text(encoding="utf-8").replace("<html ", "<html data-live ", 1)
+    page = live.page_html()
     server.page = link_panel(page).encode()
     return server
 

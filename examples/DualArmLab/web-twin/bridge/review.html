@@ -1,0 +1,138 @@
+<style>
+  #reviewToggle {
+    border: 1px solid #86b7ab;
+    color: #066b5e;
+    background: #f4fcf9;
+  }
+  #reviewToggle:hover {
+    background: #deefe9;
+  }
+  #cameraWindow {
+    position: absolute;
+    inset: 0;
+    overflow: auto;
+    background: #f8fbfb;
+    padding: clamp(12px, 2.2vw, 28px);
+    border-radius: 15px;
+    z-index: 3;
+    container-type: inline-size;
+  }
+  #cameraWindow [hidden] {
+    display: none !important;
+  }
+  #cameraWindow .row {
+    flex-wrap: wrap;
+    gap: 9px;
+  }
+  #cameraWindow h2 {
+    font-size: 19px;
+  }
+  #cameraWindow button {
+    font-size: 14px;
+  }
+  #closeReview {
+    margin-left: auto;
+    padding: 6px 11px;
+  }
+  #clipPicker {
+    max-width: 100%;
+    margin: 14px 0 0;
+    font-variant-numeric: tabular-nums;
+  }
+  #cameraWindow p {
+    line-height: 1.65;
+    color: #506166;
+    margin: 12px 0;
+  }
+  #cameras {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 14px;
+  }
+  #cameras figure {
+    background: #14272b;
+    border-radius: 12px;
+    overflow: hidden;
+    margin: 0;
+    min-width: 0;
+  }
+  #cameras figcaption {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    color: white;
+    padding: 10px 14px;
+    font-weight: 600;
+  }
+  #cameras small {
+    color: #d2e3e0;
+  }
+  #cameras video {
+    background: #10191c;
+    width: 100%;
+    aspect-ratio: 4/3;
+    display: block;
+  }
+  #reviewActions {
+    margin-top: 16px;
+  }
+  #keepClip,
+  #restoreClip {
+    color: #fff;
+    background: #08796a;
+    font-weight: 600;
+    border-color: transparent;
+  }
+  #discardClip,
+  #doDiscard {
+    color: #a5332a;
+    border-color: #e9c7c3;
+  }
+  #confirmDiscard {
+    width: min(440px, 95vw);
+  }
+  #confirmDiscard p {
+    overflow-wrap: anywhere;
+  }
+  #reviewNotice {
+    color: #08796a;
+  }
+  @container (max-width:560px) {
+    #cameras {
+      grid-template-columns: 1fr;
+    }
+  }
+</style>
+<button id="reviewToggle" aria-controls="cameraWindow" aria-expanded="false">查看摄像头数据</button>
+<small id="reviewNotice" role="status" hidden></small>
+<section id="cameraWindow" aria-label="摄像头数据" hidden>
+  <div class="row">
+    <h2 id="reviewTitle">双摄回放</h2>
+    <button id="closeReview">返回实机视图　×</button>
+  </div>
+  <select id="clipPicker" aria-label="选择采集轮次"></select>
+  <p id="reviewInfo" role="status"></p>
+  <div id="cameras">
+    <figure>
+      <figcaption>腕摄 <small id="wristInfo">wrist.mp4</small></figcaption>
+      <video muted playsinline id="wristVideo" aria-label="腕摄画面"></video>
+    </figure>
+    <figure>
+      <figcaption>主摄 <small id="topInfo">top.mp4</small></figcaption>
+      <video muted playsinline id="topVideo" aria-label="主摄画面"></video>
+    </figure>
+  </div>
+  <div id="reviewActions" class="row">
+    <button id="playPair">同时播放</button><button id="rewindPair">回到开头</button>
+    <button class="push" id="discardClip">不保留录像</button><button id="keepClip">保留并关闭</button>
+    <button id="restoreClip" hidden>恢复本轮录像</button>
+  </div>
+  <dialog id="confirmDiscard">
+    <h2>移出本轮录像？</h2>
+    <p id="discardName"></p>
+    <p>该轮的相机原片和时间戳将一起移到待恢复目录。运动日志保持不变，之后可在轮次列表中恢复。</p>
+    <div class="row">
+      <button id="cancelDiscard">取消</button><button id="doDiscard" class="push">确认移出</button>
+    </div>
+  </dialog>
+</section>
