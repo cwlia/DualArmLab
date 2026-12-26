@@ -12,7 +12,6 @@ import json
 import math
 import sys
 import time
-import xml.etree.ElementTree as ET
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -27,16 +26,18 @@ if TYPE_CHECKING or _placo_available:
     from lerobot.model.kinematics import RobotKinematics
 
 if TYPE_CHECKING or __package__:
+    from . import joint_ranges
     from .geometry import BASE, MAX_STATIC_SPREAD_DEG, TOOL, VERSION, fit_pivot, numbers, read_yaml, transform
     from .interface import CONFIG_DIR
     from .joints import JOINTS, joint_label
 else:
+    import joint_ranges
     from geometry import BASE, MAX_STATIC_SPREAD_DEG, TOOL, VERSION, fit_pivot, numbers, read_yaml, transform
     from interface import CONFIG_DIR
     from joints import JOINTS, joint_label
 
 MODEL = CONFIG_DIR / "so101_follower_fk.urdf"
-ARM_JOINTS = tuple(JOINTS)[:5]
+ARM_JOINTS = joint_ranges.ARM_JOINTS
 IDENTITY = ("source", "arm_id", "servo_calibration_sha256", "model_sha256")
 Row = dict[str, Any]
 
@@ -73,14 +74,7 @@ def check_still(rows: list[Row], *, check_model: bool = True) -> list[float]:
 
 def model_limits(raw: bytes) -> dict[str, np.ndarray]:
     """读取锁定的几何模型，限位只用于判定模型适用范围。"""
-    root = ET.fromstring(raw)
-    limits = {}
-    for name in ARM_JOINTS:
-        limit = root.find(f"joint[@name='{name}']/limit")
-        if limit is None:
-            raise ValueError(f"模型缺少 {name} 限位")
-        limits[name] = np.rad2deg([float(limit.attrib[k]) for k in ("lower", "upper")])
-    return limits
+    return {name: np.rad2deg(pair) for name, pair in joint_ranges.model_limits_rad(raw).items()}
 
 
 class FollowerFK:
@@ -111,11 +105,7 @@ class FollowerFK:
             raise ValueError("请使用 J1–J5 单圈角度（度）和 J6 开度 0–100%，勿传原始刻度")
         if t_state_ns is not None and (type(t_state_ns) is not int or t_state_ns < 0):
             raise ValueError("t_state_ns 必须是非负整数或 null")
-        outside = [
-            joint_label(name)
-            for name, angle in zip(ARM_JOINTS, q[:5], strict=True)
-            if not self.limits[name][0] <= angle <= self.limits[name][1]
-        ]
+        outside = joint_ranges.outside_joints(q[:5], self.limits)
         world_tool = self.model.forward_kinematics(q[:5])
         world_base = self.model.robot.get_T_world_frame(BASE)
         base_tool = transform(np.linalg.inv(world_base) @ world_tool, "T_base_tool")

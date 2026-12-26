@@ -1,0 +1,455 @@
+<style>
+  body:not(.sync) #capturePanel, .sync #msg { display:none }
+  .sync #axes label { padding:5px 0; margin:0 }
+  .sync #axes { margin:8px 0 12px }
+  #capturePanel {
+    border-top: 1px solid #dbe5e4;
+    padding-top: 16px;
+  }
+  #capturePanel button {
+    width: 100%;
+    font-weight: 600;
+    min-height: 41px;
+    margin-top: 10px;
+  }
+  #capturePanel small {
+    display: block;
+    line-height: 1.55;
+    margin-top: 7px;
+  }
+  #capturePanel details {
+    margin-top: 12px;
+    font-size: 13px;
+  }
+  #capturePanel summary {
+    cursor: pointer;
+    color: #526562;
+  }
+  #capturePanel pre {
+    max-height: 175px;
+    overflow: auto;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    font: 12px/1.6 monospace;
+    background: #f1f5f5;
+    padding: 9px;
+    border-radius: 6px;
+  }
+  #runState {
+    font-weight: 600;
+    color: #08796a;
+  }
+  #startRun {
+    background: #08796a;
+    color: white;
+  }
+  #stopRun {
+    background: #b63e35;
+    color: white;
+  }
+  #confirmRun, #turn5Run {
+    background: #954b12;
+    color: white;
+  }
+  #prompt, #turnPrompt {
+    color: #814810;
+    margin: 10px 0 0;
+    font-size: 13px;
+    line-height: 1.6;
+  }
+  #terminalError {
+    color: #ac352c;
+    overflow-wrap: anywhere;
+    margin-top: 7px;
+  }
+  #pickForm {
+    margin-top:12px;
+    padding:12px;
+    background:#f2f7f6;
+    border-radius:9px;
+    font-size:13px;
+  }
+  #pickForm .pickToggle {
+    display:flex;
+    align-items:center;
+    gap:6px;
+    font-weight:600;
+  }
+  #pickForm input[type=checkbox] { accent-color:#08796a; margin:0; width:auto }
+  #pickOptions .pickGrid {
+    display:grid;
+    grid-template-columns:repeat(3,minmax(0,1fr));
+    gap:7px;
+    margin-top:10px;
+  }
+  #pickAdvanced .pickGrid { grid-template-columns:repeat(2,minmax(0,1fr)) }
+  #pickOptions :is(input:not([type=checkbox]), select) {
+    display:block;
+    width:100%;
+    min-width:0;
+    padding:7px 3px;
+    margin-top:4px;
+    font:inherit;
+    border:1px solid #bdceca;
+    border-radius:5px;
+    background:white;
+    color:#203134;
+  }
+  #pickOptions small { color:#526562; overflow-wrap:anywhere }
+  #pickAdvanced { padding-top:8px; border-top:1px solid #d6e4e1 }
+  #pickSummary { color:#08796a; margin-left:4px; overflow-wrap:anywhere }
+  #pickRenew { margin-top:8px }
+  #pickHint.warn { color:#ac352c }
+  #pickCoach { font-size:13px; margin-top:10px; padding:10px; background:#f2f7f6; border-radius:8px }
+  #pickOpening { font-weight:700; font-variant-numeric:tabular-nums }
+  #pickJ2 { color:#ac352c; font-weight:700 }
+  #pickOpening.inRange { color:#08796a }
+  #capturePanel [hidden] {
+    display: none !important;
+  }
+</style>
+<section id="capturePanel">
+  <div class="row">
+    <h2>实机联合采集</h2>
+    <span id="runState" class="push" role="status">连接中</span>
+  </div>
+  <small id="runNote">先只读检查双臂通信，再录双摄，确认遥操后开始跟随。</small>
+  <form id="pickForm" autocomplete="off" hidden>
+    <label class="pickToggle"><input type="checkbox" id="pickEnabled" checked> 抓取专项 · 自动截取 S–H</label>
+    <div id="pickOptions">
+      <div class="pickGrid">
+        <label>采集模式<select id="pickSplit"><option value="pilot">试录</option><option value="train">训练</option><option value="val">验证</option></select></label>
+        <label>方块位置<select id="pickCube"><option value="P1">P1 左近</option><option value="P2">P2 右近</option><option value="P3">P3 中间</option><option value="P4">P4 左远</option><option value="P5">P5 右远</option></select></label>
+        <label>投放盒位置<select id="pickBox"><option>B1</option><option>B2</option><option>B3</option></select></label>
+      </div>
+      <small id="pickHint">面向工作区，从底座后方判断左右和远近。</small>
+      <details id="pickAdvanced">
+        <summary>高级设置 <span id="pickSummary"></span></summary>
+        <div class="pickGrid">
+          <label>工位配置<input id="pickConfig" value="C01" required maxlength="64"></label>
+          <label>标定编号<input id="pickCal" value="C01" required maxlength="64"></label>
+        </div>
+        <small id="pickFirst">首次请核对这两个默认编号，确认后会在本机记住。</small>
+        <small>批次 <span id="pickBatch">自动生成</span> · 试次自动编号</small>
+        <label class="pickToggle" id="pickRenew" hidden><input type="checkbox" id="pickNew"> 下一条开启新批次</label>
+      </details>
+    </div>
+  </form>
+  <button id="startRun" disabled>●　开始采集</button>
+  <div id="prompt" hidden>
+    请在置顶浮窗核对左侧腕摄与右侧主摄，支撑好从臂，清空运动范围，手离开从臂和夹口。确认后，对齐通过将立即上力跟随。
+    <button id="confirmRun">确认开始遥操并记录关节</button>
+  </div>
+  <div id="turnPrompt" role="alert" hidden>
+    <strong id="turnDetail"></strong>
+    <small>保持双臂静止，支撑好从臂，手离开从臂和夹口。仅清除上方列出的 J5 圈数，复核并重新对齐通过后会立即上力跟随。不确认请点停止。</small>
+    <button id="turn5Run">确认清除 J5 圈数并继续对齐</button>
+  </div>
+  <button id="stopRun" hidden>■　停止采集</button>
+  <div id="pickCoach" hidden>
+    <span id="pickOpening"></span>
+    <small>双击腕摄可切换单画面。浮窗最小化后可从任务栏恢复。</small>
+    <small id="pickJ2" role="status" hidden></small>
+    <small>S 开度建议 20%，候选范围 15–40%。距块顶约 75 mm 停半秒，抓住后竖直抬稳半秒再横移。放好撤离后停约 1 秒，结束采集，勿在录制中返回起始位。</small>
+  </div>
+  <!-- REVIEW -->
+  <div id="terminalError" role="alert"></div>
+  <details id="logBox">
+    <summary>查看原命令输出和保存位置</summary>
+    <pre id="termLog"></pre>
+  </details>
+</section>
+<script>
+  ;(() => {
+
+    const el = (id) => document.getElementById(id)
+    const key = '__KEY__'
+    const pickFields = ['pickSplit', 'pickCube', 'pickBox', 'pickConfig', 'pickCal']
+    let savedPick = null, pickReady = false
+    function pickValues() {
+      return pickFields.map((field) => el(field).value)
+    }
+    function updatePick() {
+      const enabled = el('pickEnabled').checked && pickReady
+      const [split, cube, box, config, cal] = pickValues()
+      const sameStation = savedPick && config === savedPick[4] && cal === savedPick[5]
+      const reuse = sameStation && split === savedPick[0]
+      const frozen = {P1:'B3', P2:'B1', P3:'B2', P4:'B3', P5:'B1'}[cube] === box
+      el('pickOptions').hidden = !enabled
+      el('pickFirst').hidden = !!savedPick
+      el('pickRenew').hidden = !reuse
+      el('pickSummary').textContent = sameStation ? '已记住' : '工位 ' + config + ' · 标定 ' + cal
+      el('pickBatch').textContent = reuse && !el('pickNew').checked ? savedPick[3] : '自动生成'
+      el('pickHint').classList.toggle('warn', frozen)
+      el('pickHint').textContent = frozen
+        ? '此组合留作验收，请换一个投放盒位置。'
+        : '先张到约 20%（示教候选 15–40%），在块顶上方约 75 mm 停半秒。抬稳半秒再搬运。'
+      el('startRun').textContent = enabled && !sameStation ? '确认设置并开始采集' : '●　开始采集'
+      return !enabled || !frozen
+    }
+    function loadPick(settings) {
+      pickReady = true
+      savedPick = settings ? settings.split(',') : null
+      if (savedPick) {
+        const values = savedPick.slice(0, 3).concat(savedPick.slice(4))
+        pickFields.forEach((field, i) => { el(field).value = values[i] })
+      }
+      el('pickAdvanced').open = false
+      el('pickNew').checked = false
+      updatePick()
+    }
+    el('pickForm').onsubmit = (event) => event.preventDefault()
+    el('pickForm').oninput = updatePick
+    for (const id of ['pickConfig', 'pickCal']) {
+      el(id).pattern = '[A-Za-z0-9][A-Za-z0-9_\\-]{0,63}'
+      el(id).title = '以字母或数字开头，可用字母、数字、下划线和短横线，最多 64 个字符'
+    }
+    const cmd = 'python scripts/DualArmLab/so101.py video --teleop'
+    let run = 0,
+      active = false,
+      pending = null,
+      startId = null,
+      retryStop = false,
+      serial = 0
+    const guide = el('guide')
+    el('liveGuide').textContent = '实机采集模式显示实测反馈。采集期间不能切换模式，请主动点停止，勿依赖关闭网页停机。'
+    let locked = false
+    function lockModes(lock) {
+      if (lock && !el('load') && !document.body.classList.contains('sync')) el('live').click()
+      if (locked === lock || el('record').classList.contains('on')) return
+      locked = lock
+      for (const id of ['manual', 'history']) el(id).disabled = lock
+    }
+    new MutationObserver(() => {
+      if (!document.body.classList.contains('sync') && !windowEl.hidden) closeWindow()
+    }).observe(document.body, {attributes:true, attributeFilter:['class']})
+    guide.insertAdjacentHTML(
+      'beforeend',
+      '<p><b>开始采集</b>　只读检查双臂通信，通过后开始录像。出现预览后，在本页确认启动真机遥操。确认前只录视频。</p><p><b>停止采集</b>　向本轮命令发送 Ctrl+C。等程序退出，查看原命令输出，核对卸力及文件保存情况。连续 5 秒未收到采集页状态轮询会请求停止。退出后仍需核对卸力结果。</p><p>原目录为 ~/dualarmlab-videos/ 和 ~/dualarmlab-logs/teleop/。</p>',
+    )
+    // REVIEW_JS
+    // 只读显示。主臂请求也要留在从臂行程内，避免回程时才发现两臂的行程差。
+    function j2Margin(spans, leader, follower) {
+      if (!Array.isArray(spans) || spans.length !== 12 ||
+          ![spans[1], spans[7]].every(n => Number.isInteger(n) && n > 0 && n <= 4095) ||
+          ![leader, follower].every(Number.isFinite)) return null
+      const half = n => n * 180 / 4095
+      return Math.min(
+        half(Math.min(spans[1], spans[7])) - Math.abs(leader),
+        half(spans[7]) - Math.abs(follower),
+      )
+    }
+    const spans = JSON.parse(document.documentElement.dataset.spans || 'null')
+    function showJ2() {
+      const hint = el('pickJ2')
+      const live = !el('pickCoach').hidden && el('status')?.textContent.startsWith('● 实机反馈')
+      const values = live ? document.querySelectorAll('#axes label:nth-of-type(2) output') : []
+      const angles = Array.from(values, node => node.value?.trim() ? Number(node.value) : NaN)
+      const margin = j2Margin(spans, ...angles)
+      // 12° 仅是视觉提醒，不参与控制或保护。缺少本地标定或实时反馈时隐藏。
+      hint.hidden = margin === null || margin > 12
+      hint.textContent = hint.hidden ? '' : (margin < 0 ? 'J2 已到标定边界' : 'J2 距标定边界约 ' + margin.toFixed(1) + '°') +
+        '。放置撤离后及时停止采集，勿继续回程。'
+    }
+    setInterval(showJ2, 100)
+    function show(s) {
+      run = s.run
+      active = s.active
+      lockModes(active)
+      const out = s.output
+      const failed =
+        out.includes('双摄录像中断') || out.includes('录像异常') || out.includes('无法确认从臂已卸力')
+      const finished = !active && s.code !== null
+      const problem = failed || (finished && s.code !== 0)
+      const teleop = out.includes('开始跟随。') && !out.includes('已核对从臂的六个关节均已卸力')
+      el('runState').textContent = s.stopping
+        ? '正在收尾'
+        : problem
+          ? '程序异常'
+          : s.waiting
+            ? '双摄录制中'
+            : active
+              ? teleop
+                ? '联合采集中'
+                : s.confirmed
+                  ? '遥操启动中'
+                  : '正在启动'
+              : finished
+                ? '命令已结束'
+                : '待采集'
+      el('runNote').textContent = s.stopping
+        ? '请等待原程序退出，核对卸力及保存结果。'
+        : s.waiting
+          ? '双摄已就绪。确认后才会开始记录关节。'
+          : active
+            ? '请点击停止并核对卸力。连续 5 秒无状态轮询将请求停止。'
+            : finished
+              ? '展开下方输出，核对本轮记录和退出信息。'
+              : '先只读检查双臂通信，再录双摄，确认遥操后开始跟随。'
+      if (finished && problem && out.includes('采集通信检查未通过。')) {
+        el('runState').textContent = '双臂通信检查未通过'
+        el('runNote').textContent = out.split('采集通信检查未通过。').pop().split(/\r?\n/)[0].trim()
+      } else if (finished && problem && out.includes('Missing motor IDs:')) {
+        el('runState').textContent = '电机通信中断'
+        el('runNote').textContent = '请核对电机外接电源、控制板和总线连接，详见下方输出。'
+      } else if (finished && problem && /[主从]臂 J[1-5] 实际位置/.test(out)) {
+        el('runState').textContent = '关节反馈超限'
+        el('runNote').textContent = out.match(/[主从]臂 J[1-5] 实际位置[^\r\n]*/)[0] + '。请核对卸力结果及起始姿态。'
+      } else if (active && s.confirmed && !teleop && !failed && !s.stopping && out.includes('待对齐，未上力')) {
+        el('runNote').textContent = out.split(/\r?\n/).filter(line => line.includes('待对齐')).pop()
+      } else if (s.waiting && out.includes('采集提示 ')) {
+        el('runNote').textContent = out.split(/\r?\n/).filter(line => line.includes('采集提示 ')).join(' ')
+      }
+      if (s.pick_available && (!pickReady || s.pick_settings !== (savedPick && savedPick.join(',')))) {
+        loadPick(s.pick_settings)
+      }
+      // 复用孪生页已经显示的从臂反馈。无实时数据时不沿用上一读数。
+      // 只在采集命令明确核对同轮 J2 保护、六轴卸力和双摄收尾后，才切换为离线状态。
+      const guardReview = !failed && s.command?.includes('record collect') &&
+        out.split(/\r?\n/).includes('J2 保护停机，已确认卸力和双摄收尾，正在离线登记。')
+      if (guardReview) {
+        el('runState').textContent = active ? 'J2 保护 · 离线处理中' : 'J2 保护停机'
+        el('runNote').textContent = active
+          ? '已核对卸力和录像收尾。正在登记或复核，请等待原命令退出。'
+          : out.includes('自动复核未完成') ? '原片已登记。请在下方查看离线重试命令。'
+          : '请查看下方原始保护记录及保存结果。整条不能直接用于训练。'
+      }
+      const coach = !guardReview && s.pick_available && s.command?.includes('record collect') && active && teleop && !s.stopping && !failed
+      el('pickCoach').hidden = !coach
+      showJ2()
+      if (coach) {
+        const output = document.querySelector('#axes label:last-of-type output:last-of-type')
+        const live = el('status')?.textContent.startsWith('● 实机反馈')
+        const pct = live && output?.value ? Number(output.value) : NaN
+        const valid = Number.isFinite(pct) && pct >= 0 && pct <= 100
+        const within = valid && pct >= 15 && pct <= 40
+        el('pickOpening').classList.toggle('inRange', within)
+        el('pickOpening').textContent = valid
+          ? '从臂开度 ' + pct.toFixed(1) + '%' + (within ? ' · 在示教开度范围内' : '')
+          : '等待从臂开度反馈'
+      }
+      if (finished && !problem && out.includes('试录诊断视频')) {
+        el('runState').textContent = '已生成诊断视频'
+        el('runNote').textContent = '未取得合格的 S–H 段，请在下方查看实测值和诊断视频路径。'
+      }
+      el('pickForm').hidden = !s.pick_available || active
+      el('startRun').hidden = active
+      if (el('autoPick')) el('autoPick').style.display = active ? 'none' : 'flex'
+      el('startRun').disabled = !!s.auto_active
+      if (s.auto_active) el('runNote').textContent = '请先在自动抓取页结束本轮并关闭预览。'
+      el('stopRun').hidden = !active || guardReview
+      el('stopRun').disabled = s.stopping || guardReview
+      el('prompt').hidden = !s.waiting || failed
+      el('turnPrompt').hidden = !s.turn_waiting || failed
+      if (s.turn_waiting && !failed) {
+        el('runState').textContent = '等待清圈确认'
+        const role = s.turn_detail.includes('、') ? '双臂' : s.turn_detail.slice(0, 2)
+        el('runNote').textContent = '检测到' + role + ' J5 跨圈，30 秒内未确认将取消本次启动。'
+        el('turnDetail').textContent = s.turn_detail
+        el('turn5Run').textContent = '确认清除' + role + ' J5 圈数并继续对齐'
+      }
+      el('terminalError').textContent = problem
+        ? active
+          ? '双摄异常，请立即停止采集并检查原程序输出。'
+          : '请检查原命令输出，退出码 ' + s.code
+        : ''
+      if (problem) {
+        const detail = out.match(/双摄录像中断。([^\r\n]+)/)
+        if (detail) el('terminalError').textContent = detail[1] + (active ? ' 请停止采集。' : '')
+      }
+      reviewState(s)
+      const log = el('termLog'),
+        text = (s.command || cmd) + '\n' + out
+      if (finished && log.dataset.done !== String(run)) {
+        el('logBox').open = true
+        log.dataset.done = String(run)
+      }
+      if (s.confirmed && !teleop && active && log.dataset.align !== String(run)) {
+        el('logBox').open = true
+        log.dataset.align = String(run)
+      }
+      if (log.textContent !== text) {
+        log.textContent = text
+        if (problem) el('logBox').open = true
+        log.scrollTop = log.scrollHeight
+      }
+    }
+    async function request(action) {
+      const pick = !el('pickForm').hidden && el('pickEnabled').checked
+      if (action === 'start' && pick) {
+        if (!updatePick()) return
+        if (!el('pickForm').checkValidity()) {
+          el('pickAdvanced').open = true
+          el('pickForm').reportValidity()
+          return
+        }
+      }
+      const id = ++serial
+      const headers = { 'X-Bridge': key, 'X-Run': String(run) }
+      if (action === 'start') {
+        if (pick) {
+          const [split, cube, box, config, cal] = pickValues()
+          const mode = el('pickNew').checked && !el('pickRenew').hidden ? 'new' : 'auto'
+          headers['X-Pick'] = [split, cube, box, mode, config, cal].join(',')
+        }
+        lockModes(true)
+        startId = crypto.randomUUID()
+        headers['X-Start-Id'] = startId
+        el('startRun').disabled = true
+        el('stopRun').hidden = false
+        el('stopRun').disabled = false
+      }
+      if (action === 'turn5' || action === 'stop') el('turnPrompt').hidden = true
+      if (action === 'stop') {
+        retryStop = true
+        if (startId) headers['X-Start-Id'] = startId
+        el('prompt').hidden = true
+        el('stopRun').disabled = true
+      }
+      if (action !== 'status') pending = action
+      try {
+        const res = await fetch('/' + action, {
+          method: action === 'status' ? 'GET' : 'POST',
+          headers,
+          cache: 'no-store',
+          signal: AbortSignal.timeout(action === 'stop' ? 1000 : 4000),
+        })
+        const s = await res.json()
+        if (id !== serial) return
+        // A conflict is authoritative for this run. Never aim a retry at a later run.
+        if (action === 'stop' && (res.ok || res.status === 409)) retryStop = false
+        if (!res.ok) throw Error(s.error || '原程序未响应')
+        startId = null
+        show(s)
+      } catch (e) {
+        if (id !== serial) return
+        el('stopRun').disabled = false
+        el('terminalError').textContent = retryStop
+          ? '停止未确认，正在重试。请立即核对设备状态。'
+          : '无法确认执行状态，请检查原程序或重新打开桌面入口。' + e.message
+        el('startRun').disabled = true
+        el('prompt').hidden = true
+      } finally {
+        if (id === serial && action !== 'status') pending = null
+      }
+    }
+    for (const action of ['start', 'confirm', 'turn5', 'stop'])
+      el(action + 'Run').onclick = () => {
+        // Stop supersedes an in-flight confirmation or start. Its response
+        // owns the UI until it settles, even if the old request finishes first.
+        if (!pending || (action === 'stop' && pending !== 'stop')) request(action)
+      }
+    addEventListener('beforeunload', (e) => {
+      if (active || pending) {
+        e.preventDefault()
+        e.returnValue = ''
+      }
+    })
+    async function poll() {
+      // Never renew the capture heartbeat while the requested stop is unacknowledged.
+      if (!pending) await request(retryStop ? 'stop' : 'status')
+      setTimeout(poll, active ? 350 : 1000)
+    }
+    poll()
+  })()
+</script>

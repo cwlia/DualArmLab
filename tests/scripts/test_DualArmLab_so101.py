@@ -501,6 +501,239 @@ def test_out_of_range_during_motion(pair: tuple, monkeypatch: pytest.MonkeyPatch
     follower.bus.disable_torque.assert_called_once()
 
 
+@pytest.mark.parametrize(
+    ("before", "feedback", "held"),
+    [(820, 1547, 1520), (816, 1519, 1516), (816, 1535, 1516)],
+)
+def test_teleop_j2_endpoint_recovery(
+    pair: tuple, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, before: int, feedback: int, held: int
+) -> None:
+    """Reproduce the three J2 stops with simulated registers, then retreat and resume."""
+    leader, follower = pair
+    follower.config.max_relative_target = None
+    for arm, low, high, pos in [(leader, 803, 3218, before), (follower, 1516, 3905, feedback)]:
+        cal = arm.bus.calibration["shoulder_lift"]
+        cal.range_min, cal.range_max = low, high
+        arm.bus.registers["Present_Position"]["shoulder_lift"] = pos
+
+    moves = iter([815, 816, 820])
+
+    def advance(delay: float) -> None:
+        pos = next(moves, None)
+        if pos is None:
+            raise KeyboardInterrupt
+        leader.bus.registers["Present_Position"].update(shoulder_lift=pos, shoulder_pan=2005)
+
+    monkeypatch.setattr(teleop_guard.time, "sleep", advance)
+    with pytest.raises(KeyboardInterrupt), motion_log.MotionLog(directory=tmp_path).session() as log:
+        teleop_guard.run_pair(*pair, 60, move=True, log=log)
+    (log_file,) = tmp_path.glob("*.jsonl")
+    rows = [json.loads(line) for line in log_file.read_text().splitlines()]
+    first, edge, jitter, resumed = (row for row in rows if row["event"] == "frame")
+    assert first["command_raw"]["J2"] == held
+    assert edge["leader_raw"]["J2"] == 815
+    assert edge["action_requested"][1] == pytest.approx(-105.0989)
+    assert edge["requested_raw"]["J2"] == 1515
+    for row in (edge, jitter):
+        assert row["write_ok"] and row["boundary_held_raw"] == {"J2": held}
+        assert row["target_raw"]["J2"] == row["command_raw"]["J2"] == held
+        assert row["action_sent"][1] == pytest.approx((held - 2710.5) * 360 / 4095)
+        assert row["command_raw"]["J1"] == 2005
+    assert "boundary_held_raw" not in resumed and resumed["command_raw"]["J2"] == 1520
+    assert all(
+        1516 <= call.args[1]["shoulder_lift"] <= 3905 for call in follower.bus.sync_write.call_args_list
+    )
+    follower.bus.disable_torque.assert_called_once()
+
+
+@pytest.mark.parametrize("side", [-1, 1])
+def test_leader_endpoint_tolerance_only_during_tracking(
+    pair: tuple, monkeypatch: pytest.MonkeyPatch, side: int
+) -> None:
+    leader, follower = pair
+    endpoint = 2000 + side * 1000
+    leader_pos = leader.bus.registers["Present_Position"]
+    leader_pos["wrist_flex"] = endpoint + side
+    follower.bus.registers["Present_Position"]["wrist_flex"] = endpoint
+    with pytest.raises(ValueError, match="主臂 J4 实际位置"):
+        teleop_guard.run_pair(*pair, 60, move=True)
+    follower.bus.sync_write.assert_not_called()
+    leader_pos["wrist_flex"] = endpoint
+    moves = iter([endpoint + side, endpoint + 2 * side])
+
+    def advance(delay: float) -> None:
+        leader_pos["wrist_flex"] = next(moves)
+
+    monkeypatch.setattr(teleop_guard.time, "sleep", advance)
+    with pytest.raises(ValueError, match="主臂 J4 实际位置"):
+        teleop_guard.run_pair(*pair, 60, move=True)
+    assert follower.bus.sync_write.call_count == 3
+    assert all(call.args[1]["wrist_flex"] == endpoint for call in follower.bus.sync_write.call_args_list)
+    follower.bus.disable_torque.assert_called_once()
+
+
+@pytest.mark.parametrize("lag", [20, 28])
+def test_endpoint_step_intersection(pair: tuple, monkeypatch: pytest.MonkeyPatch, lag: int) -> None:
+    """Keep J2 at 2900 or reject the whole frame if the 2-degree cap would move it."""
+    leader, follower = pair
+    bus = follower.bus
+    name = "shoulder_lift"
+    bus.calibration[name].range_min, bus.calibration[name].range_max = 1100, 2900
+    for arm in pair:
+        arm.bus.registers["Present_Position"][name] = 2900
+
+    def advance(delay: float) -> None:
+        if bus.sync_write.call_count > 2:
+            if lag == 28:
+                pytest.fail(f"limit changed held position to {bus.sync_write.call_args.args[1][name]}")
+            raise KeyboardInterrupt
+        leader.bus.registers["Present_Position"].update(shoulder_lift=2905, shoulder_pan=2005)
+        bus.registers["Present_Position"][name] = 2900 - lag
+
+    monkeypatch.setattr(teleop_guard.time, "sleep", advance)
+    expected = pytest.raises(ValueError, match="J2.*限步") if lag == 28 else pytest.raises(KeyboardInterrupt)
+    with expected:
+        teleop_guard.run_pair(*pair, 60, move=True)
+    assert bus.sync_write.call_count == (2 if lag == 28 else 3)
+    assert all(call.args[1][name] == 2900 for call in bus.sync_write.call_args_list)
+    bus.disable_torque.assert_called_once()
+    assert not any(bus.registers["Torque_Enable"].values())
+
+
+@pytest.mark.parametrize("delay_at", ["sleep", "read", "write", "retreat"])
+def test_endpoint_deadline(pair: tuple, monkeypatch: pytest.MonkeyPatch, delay_at: str) -> None:
+    """Expire at 250 ms even at 1 Hz, on late recovery and after a slow control cycle."""
+    leader, follower = pair
+    bus = follower.bus
+    pos = leader.bus.registers["Present_Position"]
+    pos["shoulder_pan"] = bus.registers["Present_Position"]["shoulder_pan"] = 3000
+    now = 0.0
+    first_edge = None
+
+    def advance(delay: float) -> None:
+        nonlocal now, first_edge
+        if bus.sync_write.call_count == 2:
+            now += delay
+            first_edge = now
+            pos["shoulder_pan"] = 3001
+        elif bus.sync_write.call_count == 3:
+            now += delay if delay_at == "sleep" else 0.15
+            if delay_at == "retreat":
+                now += 0.12
+                pos["shoulder_pan"] = 2998
+        else:
+            pytest.fail("a command was sent after the hold expired")
+
+    original = executor.Executor.get_observation
+
+    def observe(self, start, trace):
+        nonlocal now
+        result = original(self, start, trace)
+        if bus.sync_write.call_count == 3 and delay_at == "read":
+            now += 0.12
+        return result
+
+    command = executor.GripperController.command
+
+    def adjust(self, **kwargs):
+        nonlocal now
+        if bus.sync_write.call_count == 3 and delay_at == "write":
+            now += 0.12
+        return command(self, **kwargs)
+
+    monkeypatch.setattr(executor.Executor, "get_observation", observe)
+    monkeypatch.setattr(executor.GripperController, "command", adjust)
+    monkeypatch.setattr(teleop_guard, "time", SimpleNamespace(monotonic=lambda: now, sleep=advance))
+    with pytest.raises(ValueError, match="J1 持续越界"):
+        teleop_guard.run_pair(*pair, 1 if delay_at == "sleep" else 60, move=True)
+    assert bus.sync_write.call_count == 3
+    if delay_at == "sleep":
+        assert now - first_edge == pytest.approx(0.25)
+    bus.disable_torque.assert_called_once()
+    assert not any(bus.registers["Torque_Enable"].values())
+
+
+def test_endpoint_jitter_does_not_restart_timer(pair: tuple, monkeypatch: pytest.MonkeyPatch) -> None:
+    leader, follower = pair
+    for arm in pair:
+        arm.bus.registers["Present_Position"]["shoulder_pan"] = 3000
+    clock = Mock(return_value=0.0)
+    moves = iter([(0.1, 3001), (0.2, 3000), (0.3, 3001), (0.36, 3000)])
+
+    def advance(delay: float) -> None:
+        clock.return_value, pos = next(moves)
+        leader.bus.registers["Present_Position"]["shoulder_pan"] = pos
+
+    monkeypatch.setattr(teleop_guard, "time", SimpleNamespace(monotonic=clock, sleep=advance))
+    with pytest.raises(ValueError, match="J1 持续越界"):
+        teleop_guard.run_pair(*pair, 60, move=True)
+    assert follower.bus.sync_write.call_count == 5
+    follower.bus.disable_torque.assert_called_once()
+
+
+@pytest.mark.parametrize(("offset", "lag"), [(14, 0), (1, 35)])
+def test_endpoint_rejects_excess_or_lag(pair: tuple, offset: int, lag: int) -> None:
+    leader, follower = (arm.bus for arm in pair)
+    name = "shoulder_lift"
+    follower.calibration[name].range_max = 2900
+    follower.calibration[name].range_min = 1100
+    previous = dict.fromkeys(leader.motors, 2000)
+    previous[name] = 2900
+    source = {**previous, name: 2900 + offset}
+    limits = teleop_guard._TeleopLimits()
+    with pytest.raises(ValueError, match="J2 目标"):
+        limits.request(leader, follower, source, source, previous, {**previous, name: 2900 - lag}, {})
+    follower.sync_write.assert_not_called()
+
+
+@pytest.mark.parametrize("source", ["replay", "rollout"])
+def test_automatic_execution_rejects_single_count_excess(pair: tuple, source: str) -> None:
+    bus = pair[1].bus
+    pos = bus.registers["Present_Position"]
+    pos["shoulder_lift"] = 1000
+    steps = teleop_guard._step_counts(bus, pair[1].config.max_relative_target)
+    arm = executor.Executor(bus, pos, steps, source, None)
+    arm.first = False
+    obs = executor.Observation([], pos, {}, {})
+    request = teleop_guard._units(bus, {**pos, "shoulder_lift": 999})
+    with pytest.raises(ValueError, match="J2 目标"):
+        arm.send_action(request, obs, 0.0, {})
+    bus.sync_write.assert_not_called()
+
+
+def test_teleop_boundary_holds_only_until_stable_retreat(pair: tuple) -> None:
+    """A jump cannot clear an active hold, even if the new sample lands in range."""
+    leader, follower = (arm.bus for arm in pair)
+    name = "shoulder_lift"
+    follower.calibration[name].range_min = 1100
+    follower.calibration[name].range_max = 2900
+    previous = dict.fromkeys(leader.motors, 2000)
+    previous[name] = 2900
+    limits = teleop_guard._TeleopLimits()
+    source = previous
+    for pos in (2905, 2913):
+        last, source = source, {**previous, name: pos}
+        trace = {}
+        desired = limits.request(leader, follower, source, last, previous, previous, trace)
+        assert trace["boundary_held_raw"] == {name: 2900}
+        assert teleop_guard.convert_action(follower, desired, previous, startup=False)[name] == 2900
+    with pytest.raises(ValueError, match="读数跳变"):
+        limits.request(leader, follower, {**previous, name: 2000}, source, previous, previous, {})
+
+
+@pytest.mark.parametrize("name", ["wrist_roll", "shoulder_lift"])
+def test_endpoint_margin_never_extends_follower_writes(pair: tuple, name: str) -> None:
+    follower = pair[1].bus
+    previous = follower.registers["Present_Position"].copy()
+    previous[name] = 3000
+    follower.registers["Present_Position"][name] = 3001
+    with pytest.raises(ValueError, match="实际位置"):
+        teleop_guard._position_feedback(follower, follower=True, previous_leader=previous)
+    with pytest.raises(ValueError, match="指令"):
+        teleop_guard._write_goals(follower, {**previous, name: 3001})
+    follower.sync_write.assert_not_called()
+
+
 def test_partial_torque_failure(pair: tuple) -> None:
     """Even a partial torque enable must run cleanup."""
     pair[1].bus.enable_torque.side_effect = ConnectionError("partial")
@@ -1027,6 +1260,7 @@ def test_teleop_j4_uses_calibrated_range(
     assert not rejected["write_ok"] and "command_raw" not in rejected
     assert "J4 实际位置 3147 超出 803–3146" in last["reason"]
     assert last["frames"] == 3 and last["dropped"] == 0
+    assert last["torque_release_verified"] is True
     assert pair[1].bus.sync_write.call_count == 3
     pair[1].bus.disable_torque.assert_called_once()
 
@@ -1190,6 +1424,38 @@ def test_j6_contact_keeps_arm_targets_and_honors_fault(
     assert rows[5]["J6 下发刻度"] == "1980" and rows[5]["限步关节"] == ""
     assert rows[8]["J6 电流调节量（刻度）"] == "5" and rows[8]["J6 下发刻度"] == "1985"
     assert rows[9]["发送结果"] == "未发送" and not rows[9]["J6 下发刻度"]
+
+
+def test_teleop_j6_stall_records_reason_and_stops_on_alarm(
+    pair: tuple, cli_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    leader, follower = pair
+    bus = follower.bus
+    leader.bus.registers["Present_Position"]["gripper"] = 1900
+    bus.registers["Present_Current"]["gripper"] = 60
+    bus.registers["Present_Load"]["gripper"] = -140
+    clock = Mock(return_value=0.0)
+
+    def advance(delay: float) -> None:
+        clock.return_value += delay
+        frame = bus.sync_write.call_count - 1
+        if frame == 14:
+            bus.registers["Status"]["gripper"] = 32
+        assert frame <= 14
+
+    monkeypatch.setattr(teleop_guard, "time", SimpleNamespace(monotonic=clock, sleep=advance))
+    with pytest.raises(SystemExit) as stopped:
+        so101.main(["teleoperate"])
+    assert stopped.value.code == 1
+    (raw,) = cli_dir.glob("*.jsonl")
+    events = list(map(json.loads, raw.read_text().splitlines()))
+    frames = [r for r in events if r["event"] == "frame"]
+    assert [r["command_raw"]["J6"] for r in frames[:-1]] == [1900] * 12 + [1980] * 2
+    assert frames[12]["j6_contact_reason"] == "持续受阻"
+    assert frames[-1]["j6_status"] == 32 and not frames[-1]["write_ok"]
+    assert events[-1]["torque_release_verified"] is True
+    assert "判据 持续受阻" in motion_log.report_paths(raw)[0].read_text(encoding="utf-8")
+    bus.disable_torque.assert_called_once()
 
 
 def test_teleop_video_id(pair: tuple, cli_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1613,6 +1879,32 @@ def test_cleanup_on_first_packet_failure(pair: tuple, fault: str) -> None:
     bus.disable_torque.assert_called_once()
     assert not any(bus.registers["Torque_Enable"].values())
     bus.disconnect.assert_called_once_with(disable_torque=False)
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_interrupted_release_log(pair: tuple, tmp_path: Path, failed: bool) -> None:
+    """A missing torque acknowledgement must not be logged as successful cleanup."""
+    bus = pair[1].bus
+    steps = teleop_guard._step_counts(bus, pair[1].config.max_relative_target)
+    expected = (
+        pytest.raises(RuntimeError, match="无法确认从臂已卸力")
+        if failed
+        else pytest.raises(KeyboardInterrupt)
+    )
+    with (
+        expected,
+        motion_log.MotionLog(directory=tmp_path).session() as log,
+        teleop_guard._holding(bus, bus.registers["Present_Position"], steps, teleop=True, log=log),
+    ):
+        bus.sync_read.reset_mock()
+        if failed:
+            bus.sync_read.side_effect = OSError("torque unreadable")
+        raise KeyboardInterrupt
+    (path,) = tmp_path.glob("*.jsonl")
+    last = json.loads(path.read_text().splitlines()[-1])
+    assert last["event"] == "stop" and last["torque_release_verified"] is not failed
+    bus.disable_torque.assert_called_once()
+    assert [call.args[0] for call in bus.sync_read.call_args_list] == ["Torque_Enable", "Torque_Enable"]
 
 
 def test_fallback_on_release_error(pair: tuple) -> None:
@@ -2094,3 +2386,37 @@ def test_wrist_cli_static_round_trip_no_robot_writes(
     bus.enable_torque.assert_not_called()
     bus.disable_torque.assert_not_called()
     bus.disconnect.assert_called_once_with(disable_torque=False)
+
+
+@pytest.mark.parametrize("recover", [True, False])
+def test_j2_alignment_target_outside_waits_without_writing(pair, monkeypatch, recover, capsys):
+    lead, follow = (arm.bus for arm in pair)
+    for bus, low, high, pos in [(lead, 803, 3218, 815), (follow, 1516, 3905, 1520)]:
+        cal = bus.calibration["shoulder_lift"]
+        cal.range_min, cal.range_max = low, high
+        bus.registers["Present_Position"]["shoulder_lift"] = pos
+    clock = Mock(return_value=1.0)
+    ticks = []
+
+    def advance(delay):
+        ticks.append(delay)
+        clock.return_value += delay
+        if recover:
+            lead.registers["Present_Position"]["shoulder_lift"] = 820
+
+    monkeypatch.setattr(teleop_guard, "time", SimpleNamespace(monotonic=clock, sleep=advance))
+    monkeypatch.setattr(teleop_guard, "ALIGN_TIMEOUT_S", 0.45)
+    steps = teleop_guard._step_counts(follow, None)
+    with pytest.raises(ValueError, match="J2 目标 1515 超出") as exc:
+        teleop_guard._preflight(lead, follow, display=False)
+    assert "跟随" not in str(exc.value)
+    if recover:
+        _wait_for_alignment(lead, follow, steps)
+        assert len(ticks) == 2
+    else:
+        with pytest.raises(RuntimeError, match="超时"):
+            _wait_for_alignment(lead, follow, steps)
+    assert "待对齐，未上力" in capsys.readouterr().out
+    for bus in (lead, follow):
+        bus.sync_write.assert_not_called()
+        bus.enable_torque.assert_not_called()

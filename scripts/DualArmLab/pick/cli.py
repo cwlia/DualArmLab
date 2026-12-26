@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING
 import cv2
 import numpy as np
 
-from .. import hover, hover_trial, rollout
+from .. import hover, hover_trial, joint_ranges, rollout
 from ..calibration import core, visual
 from ..interface import FPS, IMAGE_SHAPE, MODEL_INTERFACE, PICK_TASK, action_request, read_json
 from .demo import Demo, projection
@@ -223,9 +223,10 @@ def _scan(
     servo = read_json(servo_path)
     fk = hover_trial.JawFK()
     # 仅用于本机 STS3215 离线排序，真机始终由 ServoFK 读回并核验。
-    travel = {name: (c["range_max"] - c["range_min"]) * 360 / 4095 for name, c in servo.items()}
-    fk.jaw_travel_deg = travel["gripper"]
-    fk.limits = {name: np.array([-0.5, 0.5]) * travel[name] for name in fk.limits}
+    bounds = joint_ranges.calibration_ranges(servo, include_gripper=True)
+    lo, hi = bounds.pop()
+    fk.jaw_travel_deg = joint_ranges.travel_degrees(lo, hi)
+    fk.limits = {name: np.asarray(pair) for name, pair in joint_ranges.calibrated_limits(bounds).items()}
     trial = hover_trial.fit_trial(ref, rows, profile, rows[0], fk, trial_speed=args.speed)
     if args.image:
         im = cv2.imread(str(args.image.expanduser()))

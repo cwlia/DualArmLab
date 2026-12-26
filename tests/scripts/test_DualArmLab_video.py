@@ -264,3 +264,189 @@ def test_video_local_camera_ports(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(Path, "resolve", lambda path: Path("/dev/video0"))
     with pytest.raises(ValueError, match="同一相机"):
         recorder.camera_specs(recorder.CONFIG, wrist_only=True)
+
+
+@pytest.mark.parametrize("failure", ["transient", "both", "partial", "wrist"])
+def test_read_only_capture_check(monkeypatch, capsys, failure):
+    from scripts.DualArmLab import devices
+
+    missing = RuntimeError("Full found motor list (id: model_number):\n{}")
+    monkeypatch.setattr(devices, "reserve_port", lambda port: nullcontext())
+    monkeypatch.setattr(devices.time, "sleep", Mock())
+    buses = []
+    for name in ("SO101Leader", "SO101Follower"):
+        bus = Mock()
+        bus.calibration = {"elbow_flex": SimpleNamespace(range_min=747, range_max=2954)}
+        bus.sync_read.return_value = {
+            "elbow_flex": 2954, "wrist_flex": 1500, "wrist_roll": 5100 if failure == "wrist" else 2000
+        }
+        bus.resolution.return_value = 4096
+        bus.motors = dict.fromkeys(bus.sync_read.return_value, SimpleNamespace(model="sts3215"))
+        buses.append(bus)
+        monkeypatch.setattr(devices, name, Mock(return_value=SimpleNamespace(bus=bus)))
+    if failure == "both":
+        for bus in buses:
+            bus.connect.side_effect = missing
+        with pytest.raises(RuntimeError, match="主臂.*六个电机均无应答.*从臂.*六个电机均无应答"):
+            devices.check_capture_buses()
+        assert all(bus.connect.call_count == 2 for bus in buses)
+    elif failure == "partial":
+        buses[1].connect.side_effect = RuntimeError("Missing motor IDs: 4")
+        with pytest.raises(RuntimeError, match="从臂.*Missing motor IDs"):
+            devices.check_capture_buses()
+        assert buses[1].connect.call_count == 1
+        buses[0].disconnect.assert_called_once_with(disable_torque=False)
+    else:
+        if failure == "transient":
+            buses[0].connect.side_effect = [missing, None]
+        devices.check_capture_buses()
+        if failure == "wrist":
+            text = capsys.readouterr().out
+            assert "J5 实测 5100 超出单圈" in text
+            assert "从臂 J3 实测 2954 接近或超出标定端点" in text
+        assert buses[0].connect.call_count == (2 if failure == "transient" else 1)
+        for bus in buses:
+            bus.disconnect.assert_called_once_with(disable_torque=False)
+    for bus in buses:
+        assert all(call[0] in ("connect", "sync_read", "disconnect", "resolution") for call in bus.method_calls)
+
+
+def test_missing_motors_do_not_create_recording(tmp_path, monkeypatch):
+    from scripts.DualArmLab import devices
+
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(devices, "check_capture_buses", Mock(side_effect=RuntimeError("无应答")))
+    with pytest.raises(RuntimeError, match="无应答"):
+        recorder.run(SimpleNamespace(teleop=True))
+    assert not (tmp_path / "dualarmlab-videos").exists()
+
+
+@pytest.mark.parametrize("case", ["guard", "mismatch", "rejected", "camera", "forced", "other"])
+def test_collect_guard_registers_only_verified_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], case: str
+) -> None:
+    """Exercise real nested argparse exits, with no serial ports or camera processes."""
+    import sys
+
+    from scripts.DualArmLab import devices, grasp_clip, manual_collect as collect
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(sys, "stdin", Mock(isatty=lambda: True))
+    monkeypatch.setitem(sys.modules, "termios", Mock())
+    monkeypatch.setattr("builtins.input", lambda _: "y")
+    monkeypatch.setattr(devices, "check_capture_buses", Mock())
+    ctx, worker = Mock(), Mock()
+    ctx.Value.return_value = SimpleNamespace(value=1.0)
+    ctx.Process.return_value = worker
+    worker.exitcode = int(case == "camera")
+    worker.is_alive.side_effect = lambda: case == "forced" or not worker.join.called
+    monkeypatch.setattr(recorder, "mp", SimpleNamespace(get_context=lambda _: ctx))
+    monkeypatch.setattr(recorder, "time", SimpleNamespace(perf_counter=lambda: 1.0))
+
+    message = "J2 目标 1515，端点偏差过大或读数跳变，停止跟随" if case != "other" else "J5 异常"
+    follow = Mock(side_effect=ValueError(message))
+    monkeypatch.setattr(devices, "run", follow)
+    log_path = tmp_path / "teleop.jsonl"
+    monkeypatch.setattr(collect, "find_motion_log", lambda _: log_path)
+    motion = {"stop_reason": "other" if case == "mismatch" else f"ValueError {message}"}
+    load = Mock(return_value=motion)
+    monkeypatch.setattr(collect, "load_motion_log", load)
+    stop = Mock(return_value=None if case == "rejected" else 1024)
+    monkeypatch.setattr(grasp_clip, "return_stop_frame", stop)
+    session = {"trial_id": "PIL01"}
+    ingest, review = Mock(return_value=session), Mock()
+    monkeypatch.setattr(collect, "ingest_episode", ingest)
+    monkeypatch.setattr(collect, "_after_record", review)
+    out = tmp_path / "data"
+    with pytest.raises(SystemExit) as exc:
+        so101.main([
+            "record", "collect", "--cube", "P1", "--box", "B1", "--episodes", "2",
+            "--batch-id", "demo01", "--output-root", str(out),
+        ])
+    assert exc.value.code == 1
+    assert follow.call_count == 1
+    captured = capsys.readouterr()
+    assert message in captured.err
+    if case == "guard":
+        folder = tmp_path / "dualarmlab-videos" / follow.call_args.kwargs["video_id"]
+        load.assert_called_once_with(log_path, video_id=folder.name)
+        stop.assert_called_once_with(motion)
+        assert ingest.call_args.args[2:4] == (folder, log_path)
+        assert review.call_args.args[1:] == (out, session)
+        assert "原片已登记待复核" in captured.out
+    else:
+        ingest.assert_not_called()
+        review.assert_not_called()
+        if case in ("other", "forced", "camera"):
+            load.assert_not_called()
+
+
+@pytest.mark.parametrize("fps", [8, 20, 24, 30])
+def test_live_rate_uses_real_frame_intervals(fps):
+    times = recorder.deque(k / fps for k in range(fps * 2 + 1))
+    assert recorder._preview_rate(times, 2.0) == pytest.approx(fps)
+    assert recorder._preview_rate(times, 2.5) < fps
+    assert recorder._preview_rate(recorder.deque([1.0]), 1.0) is None
+
+
+@pytest.mark.parametrize("original", [0, 1])
+@pytest.mark.parametrize("reset_on_open", [False, True])
+def test_wrist_rate_scope_restores_setting(monkeypatch, tmp_path, original, reset_on_open):
+    filename = tmp_path / "device"
+    filename.touch()
+    real_open = Path.open
+    monkeypatch.setattr(Path, "open", lambda p, *a, **kw: real_open(filename, *a, **kw))
+    state = [original]
+
+    def ioctl(fd, request, buf):
+        control, value = recorder.struct.unpack("=Ii", buf)
+        assert control == 0x009A0903
+        if request == recorder._VIDIOC_S_CTRL:
+            state[0] = value
+        else:
+            assert request == recorder._VIDIOC_G_CTRL
+            buf[:] = recorder.struct.pack("=Ii", control, state[0])
+
+    monkeypatch.setattr(recorder.fcntl, "ioctl", ioctl)
+    with pytest.raises(RuntimeError, match="中断"), recorder.wrist_frame_rate(4) as verify:
+        assert state[0] == 0
+        if reset_on_open:
+            state[0] = 1
+        verify()
+        assert state[0] == 0
+        raise RuntimeError("中断")
+    assert state[0] == original
+
+
+def test_unsupported_camera_does_not_mask_errors(monkeypatch, capsys):
+    monkeypatch.setattr(Path, "open", Mock(side_effect=OSError("unsupported")))
+    with pytest.raises(OSError, match="录像失败"), recorder.wrist_frame_rate(4) as verify:
+        verify()
+        raise OSError("录像失败")
+    assert "沿用原设置" in capsys.readouterr().out
+
+
+def test_rate_warning_before_heartbeat_and_in_preview(tmp_path, monkeypatch, capsys):
+    image = np.zeros((32, 48, 3), dtype=np.uint8)
+    cams = {k: SimpleNamespace(frame_lock=Lock(), latest_timestamp=100., latest_frame=image, fps=30)
+            for k in ("top", "wrist")}
+    clock = SimpleNamespace(tick=0, now=100.)
+    beat = SimpleNamespace(value=0.0)
+    preview = Mock()
+    monkeypatch.setattr(recorder, "preview_window", lambda **kwargs: preview)
+    monkeypatch.setattr(recorder, "time", SimpleNamespace(perf_counter=lambda: clock.now))
+
+    def advance(_timeout):
+        clock.tick += 1
+        clock.now = 100 + clock.tick / 120
+        for key, step in [("top", 4), ("wrist", 5)]:
+            if not clock.tick % step:
+                cams[key].latest_timestamp = clock.now
+
+    stop = SimpleNamespace(is_set=lambda: clock.tick > 360, wait=advance)
+    recorder.record(cams, tmp_path, stop, beat, True, measure_only=True)
+    output = capsys.readouterr().out
+    assert output.count("启动实测") == 1 and "腕摄 24.00 FPS" in output and "低于 28.5" in output
+    assert preview.call_args.args[2] == pytest.approx({"top": 30, "wrist": 24})
+    assert beat.value > 102

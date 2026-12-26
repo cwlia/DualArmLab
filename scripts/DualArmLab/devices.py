@@ -7,7 +7,8 @@
 """SO-101 设备连接与检查。通过 so101.py 按需加载，离线训练无需导入硬件模块。"""
 
 import argparse
-from collections.abc import Iterator
+import time
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from pathlib import Path
@@ -23,17 +24,19 @@ from lerobot.teleoperators.so_leader import SO101Leader, SO101LeaderConfig
 from lerobot.utils.constants import HF_LEROBOT_CALIBRATION, ROBOTS, TELEOPERATORS
 
 if TYPE_CHECKING or __package__:
+    from . import joint_ranges
     from .calibration.cameras import local_camera_paths
     from .interface import SO101_CONFIG
     from .joints import joint_label, joint_values
     from .motion_log import MotionLog
-    from .teleop_guard import MAX_FPS, read_feedback, read_status, reserve_port, run_pair
+    from .teleop_guard import MAX_FPS, _read, read_feedback, read_status, reserve_port, run_pair
 else:
+    import joint_ranges
     from calibration.cameras import local_camera_paths
     from interface import SO101_CONFIG
     from joints import joint_label, joint_values
     from motion_log import MotionLog
-    from teleop_guard import MAX_FPS, read_feedback, read_status, reserve_port, run_pair
+    from teleop_guard import MAX_FPS, _read, read_feedback, read_status, reserve_port, run_pair
 
 CONFIG = SO101_CONFIG
 TELEOP_CONFIG = CONFIG.with_name("teleoperate.yaml")
@@ -112,6 +115,57 @@ def check(cfg: RecordConfig) -> None:
     print(f"试录频率 {cfg.dataset.fps} Hz，上传数据集 {cfg.dataset.push_to_hub}")
 
 
+def _capture_bus_check(arm: CalibrateConfig, label: str) -> None:
+    """单次只读快照。驱动在握手失败时自行关闭串口，完全无应答时再试一次。"""
+    device = SO101Leader(arm.teleop) if arm.teleop is not None else SO101Follower(arm.robot)
+    bus = device.bus
+    for attempt in range(2):
+        try:
+            bus.connect()
+            break
+        except RuntimeError as exc:
+            if "Full found motor list (id: model_number):\n{}" not in str(exc):
+                raise
+            if attempt:
+                raise RuntimeError("六个电机均无应答，请检查外接电源和总线连接") from exc
+            time.sleep(0.25)
+    try:
+        raw = _read(bus, "Present_Position")
+        for name, value in raw.items():
+            axis = f"{label} {joint_label(name)}"
+            if not 0 <= value < bus.resolution(bus.motors[name].model):
+                print(f"采集提示 {axis} 实测 {value} 超出单圈，未清圈。请先核对姿态。", flush=True)
+            elif name in joint_ranges.EDGE_JOINTS and name in bus.calibration:
+                cal = bus.calibration[name]
+                # 一度内仅提示，保持实际校验与写入边界不变。
+                margin = joint_ranges.count_margin(value, cal.range_min, cal.range_max)
+                if margin <= joint_ranges.EDGE_STEP_COUNTS:
+                    print(
+                        f"采集提示 {axis} 实测 {value} 接近或超出标定端点 "
+                        f"{cal.range_min}–{cal.range_max}，请先核对起始姿态。", flush=True,
+                    )
+    finally:
+        bus.disconnect(disable_torque=False)
+
+
+def check_capture_buses() -> None:
+    """联合采集前分别检查双臂，不做对齐、清圈、上力或目标写入。"""
+    cfg = load_config()
+    failed = []
+    print("正在只读检查双臂电机通信…", flush=True)
+    for role, label in (("leader", "主臂"), ("follower", "从臂")):
+        arm = one_arm(cfg, role)
+        try:
+            with reserve_port(Path(arm.device.port)):
+                _capture_bus_check(arm, label)
+        except (OSError, RuntimeError, ValueError) as exc:
+            detail = " ".join(str(exc).splitlines())
+            failed.append(f"{label} {detail}")
+    if failed:
+        raise RuntimeError("采集通信检查未通过。 " + " / ".join(failed) + "。未开始录像或跟随。")
+    print("双臂通信正常。确认后仍会重新核对标定、关节位置及对齐。", flush=True)
+
+
 def check_positions(arm: CalibrateConfig, *, show_feedback: bool = False) -> None:
     """只读检查单圈范围，允许在没有校准文件时使用。"""
     # 只连接总线。整臂 connect() 会配置舵机，从臂还可能恢复力矩。
@@ -174,7 +228,9 @@ def open_follower(cfg: RecordConfig) -> Iterator[SO101Follower]:
             follower.bus.disconnect(disable_torque=False)
 
 
-def run(args: argparse.Namespace, *, video_id: str | None = None) -> None:
+def run(
+    args: argparse.Namespace, *, video_id: str | None = None, video_ready: Callable[[], bool] | None = None
+) -> None:
     """只在检查、校准和遥操作时加载设备和配置。"""
     cfg = load_config()
     paired = args.action in ("preflight", "teleoperate")
@@ -205,6 +261,7 @@ def run(args: argparse.Namespace, *, video_id: str | None = None) -> None:
                 move=args.action == "teleoperate",
                 watch=args.action == "preflight" and args.watch,
                 log=log,
+                video_ready=video_ready,
             )
         else:
             single = one_arm(cfg, args.role)

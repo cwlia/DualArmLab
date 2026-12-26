@@ -20,6 +20,14 @@ CONTACT_FRAMES = 4
 STILL_COUNTS = 3
 RELIEF_FRAMES = 4
 
+# 人工遥操的第二条判据。原值来自低电流受阻样本，仅用于减小闭合量。
+STALL_CURRENT = 40
+STALL_LOAD = -120
+STALL_FRAMES = 12
+STALL_MAX_GAP_S = 0.05
+STALL_MIN_S = 0.15
+STALL_MAX_S = 0.30
+
 
 def _still(samples: deque[int]) -> bool:
     return len(samples) == samples.maxlen and max(samples) - min(samples) <= STILL_COUNTS
@@ -38,10 +46,12 @@ class GripperController:
         self._release = ceil(span * 0.01)
         self._relief_step = ceil(self._preload / 4)
         self._samples: deque[int] = deque(maxlen=CONTACT_FRAMES)
+        self._teleop_stall: deque[tuple[float, int, int]] = deque(maxlen=STALL_FRAMES)
         # 连续两段开度停滞却没有一致电流和负载时，停止施压，不能算抓住。
         self._stall: deque[int] | None = deque(maxlen=2 * CONTACT_FRAMES) if pick else None
         self.state = "自由跟随"
         self.contact_raw: int | None = None
+        self.contact_reason: str | None = None
         self._tightest = 0
         self._hold = 0
         self._pressing_frames = 0
@@ -62,7 +72,34 @@ class GripperController:
             self._pressing_frames = 0
         return self._hold
 
-    def command(self, *, request: int, previous: int, position: int, current: int, load: int) -> int:
+    def _stalled(
+        self, stamp: float | None, request: int, position: int, current: int, load: int
+    ) -> bool:
+        """仅累积连续遥操反馈。允许一刻度抖动，但不能把逐帧松手当作静止。"""
+        if stamp is None or current < STALL_CURRENT or load > STALL_LOAD:
+            self._teleop_stall.clear()
+            return False
+        if self._teleop_stall and not 0 < stamp - self._teleop_stall[-1][0] <= STALL_MAX_GAP_S:
+            self._teleop_stall.clear()
+        if self._teleop_stall and request > min(r for _, r, _ in self._teleop_stall) + 1:
+            self._teleop_stall.clear()
+            return False
+        self._teleop_stall.append((stamp, request, position))
+        if len(self._teleop_stall) < STALL_FRAMES or not STALL_MIN_S <= stamp - self._teleop_stall[0][0] <= STALL_MAX_S:
+            return False
+        positions = [p for _, _, p in self._teleop_stall]
+        return max(positions) - min(positions) <= STILL_COUNTS
+
+    def command(
+        self,
+        *,
+        request: int,
+        previous: int,
+        position: int,
+        current: int,
+        load: int,
+        teleop_time: float | None = None,
+    ) -> int:
         """输入从臂坐标目标、上帧实际指令和本帧写入前的反馈。"""
         self.relief_raw = 0
         if self.state == "闭合受阻":
@@ -79,12 +116,14 @@ class GripperController:
             if request < opening:
                 return opening
             self.contact_raw = None
+            self.contact_reason = None
             self.state = "自由跟随"
             return request
 
         # 本帧反馈对应上帧命令。新请求也必须仍在尝试闭合，不能把张开当成接触。
         if request > previous + 1 or position - max(previous, request) < self._gap:
             self._samples.clear()
+            self._teleop_stall.clear()
             if self._stall is not None:
                 self._stall.clear()
             self.state = "自由跟随"
@@ -98,7 +137,12 @@ class GripperController:
         else:
             self._samples.clear()
             self.state = "自由跟随"
-        if not _still(self._samples):
+        fast = _still(self._samples)
+        # pick 的矛盾反馈只能减压。遥操的低电流长窗口不参与自动抓取。
+        slow = not fast and self._stall is None and self._stalled(teleop_time, request, position, current, load)
+        if not fast and not slow:
+            if self._teleop_stall:
+                self.state = "疑似接触"
             if self._stall is not None and _still(self._stall):
                 self.state = "闭合受阻"
                 self._hold = min(position, self._maximum)
@@ -109,6 +153,8 @@ class GripperController:
         self._samples.clear()
         if self._stall is not None:
             self._stall.clear()
+        self._teleop_stall.clear()
+        self.contact_reason = "快速接触" if fast else "持续受阻"
         self.state = "夹持保持"
         self.contact_raw = position
         self._tightest = request

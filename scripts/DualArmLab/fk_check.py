@@ -18,11 +18,12 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 if TYPE_CHECKING or __package__:
-    from . import calibration_check as tables, pose
+    from . import calibration_check as tables, joint_ranges, pose
     from .geometry import BASE, TOOL, VERSION, numbers, read_yaml
     from .vision_calibration import DEFAULT_DIR
 else:
     import calibration_check as tables
+    import joint_ranges
     import pose
     from geometry import BASE, TOOL, VERSION, numbers, read_yaml
     from vision_calibration import DEFAULT_DIR
@@ -32,13 +33,13 @@ Row = dict[str, Any]
 
 def motion_report(path: Path) -> Row:
     """仅核对现有读数，旧日志没有校准指纹时不套用本机校准。"""
-    limits = np.stack(list(pose.model_limits(pose.MODEL.read_bytes()).values()))
-    low, high = limits[3]
+    limits = pose.model_limits(pose.MODEL.read_bytes())
+    low, high = limits["wrist_flex"]
     values: list[float] = []
     raw: list[int] = []
     outside_raw: list[int] = []
     intervals: list[list[int]] = []
-    outside: np.ndarray = np.zeros(5, dtype=int)
+    outside = {f"J{i}": 0 for i in range(1, 6)}
     missing = faulty = unknown = previous = 0
     for frame in pose._rows(path):
         if frame.get("event") != "frame":
@@ -60,15 +61,17 @@ def motion_report(path: Path) -> Row:
         angles = numbers(state, (6,), f"第 {seq} 帧从臂状态")[:5]
         if np.any(np.abs(angles) > 180):
             raise ValueError(f"第 {seq} 帧角度超出单圈，检查是否误用原始刻度")
-        outside += (angles < limits[:, 0]) | (angles > limits[:, 1])
+        flags = joint_ranges.outside_joints(angles, limits)
+        for label in flags:
+            outside[label] += 1
         q = float(angles[3])
         values.append(q)
         counts = frame.get("follower_raw")
         if isinstance(counts, dict) and type(counts.get("J4")) is int:
             raw.append(counts["J4"])
-            if not low <= q <= high:
+            if "J4" in flags:
                 outside_raw.append(counts["J4"])
-        if not low <= q <= high:
+        if "J4" in flags:
             if intervals and intervals[-1][-1] == seq - 1:
                 intervals[-1][-1] = seq
             else:
@@ -81,7 +84,7 @@ def motion_report(path: Path) -> Row:
         "missing_state": missing,
         "invalid_status": faulty,
         "no_status": unknown,
-        "outside_by_joint": {f"J{i}": int(n) for i, n in enumerate(outside, 1)},
+        "outside_by_joint": outside,
         "j4_limits_deg": [low, high],
         "j4_range_deg": [min(values), max(values)],
         "j4_raw_range": [min(raw), max(raw)] if raw else None,

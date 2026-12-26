@@ -84,7 +84,7 @@ class PreviewText:
             self._draw(widget)
 
     def wrap(self, widget: "tk.Label", width: int) -> None:
-        if int(widget.cget("wraplength")) != width:
+        if widget.winfo_pixels(widget.cget("wraplength")) != width:
             widget.configure(wraplength=width)
             self._draw(widget)
 
@@ -99,7 +99,7 @@ class PreviewText:
 
         from PIL import Image, ImageDraw, ImageTk
 
-        lines = _lines(widget.cget("text"), face, int(widget.cget("wraplength")) - 4)
+        lines = _lines(widget.cget("text"), face, widget.winfo_pixels(widget.cget("wraplength")) - 4)
         width = round(max(face.getlength(line) for line in lines)) + 4
         height = round(px * 1.4)
         image = Image.new("RGBA", (width, height * len(lines)))

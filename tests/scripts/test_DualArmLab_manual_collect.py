@@ -343,3 +343,75 @@ def test_optional_hold_frame() -> None:
     assert "H" not in collect.parse_stage_text("1,2,3,5,6,7")
     with pytest.raises(ValueError, match="L < H < B"):
         collect.parse_stage_text("1,2,3,2,5,6,7")
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_camera_qc_excludes_preview_and_postroll(recording, legacy):
+    video, log = recording
+    data = collect.compute_episode(video, log, legacy=legacy)
+    times = data["views"]["wrist"]
+    times[:] = [times[0] - 300_000_000, *times, times[-1] + 400_000_000]
+    data["rows"] = collect.align_session(data["views"], data["motion"], legacy=legacy)
+    qc = collect.qc_episode(**data)
+    assert not qc["hard_errors"]
+    assert not any(w["code"] == "frame_gap" for w in qc["warnings"])
+    full = qc["stats"]["recording_views"]["wrist"]
+    assert full["fps"] < collect.MIN_FPS and full["gap_gt_50ms"] == 2
+    assert qc["stats"]["views"]["wrist"]["fps"] == 30.0
+    assert qc["stats"]["views"]["wrist"]["frames"] == 12
+
+
+@pytest.mark.parametrize("problem", ["slow", "truncated", "late"])
+def test_camera_qc_still_rejects_bad_following(recording, problem):
+    video, log = recording
+    data = collect.compute_episode(video, log)
+    times = data["views"]["wrist"]
+    if problem == "slow":
+        times.pop(4)
+        times[:0] = [collect.NS - k * 16_000_000 for k in range(12, 0, -1)]
+    elif problem == "truncated":
+        del times[-4:]
+    else:
+        del times[:4]
+    data["rows"] = collect.align_session(data["views"], data["motion"])
+    qc = collect.qc_episode(**data)
+    assert qc["stats"]["recording_views"]["wrist"]["fps"] >= collect.MIN_FPS
+    if problem == "slow":
+        assert "fps_low" in {err["code"] for err in qc["hard_errors"]}
+        assert "frame_gap" in {err["code"] for err in qc["warnings"]}
+    else:
+        assert "view_coverage" in {err["code"] for err in qc["hard_errors"]}
+
+
+def test_short_clip_uses_fresh_causal_first_frame(recording):
+    video, log = recording
+    data = collect.compute_episode(video, log)
+    data["motion"]["frames"] = data["motion"]["frames"][1:4]
+    data["rows"] = collect.align_session(data["views"], data["motion"])
+    assert len(data["rows"]) == 2
+    assert not collect.qc_episode(**data)["hard_errors"]
+
+
+def test_log_binds_follower_ranges_before_first_frame(recording):
+    _, log = recording
+    assert collect.load_motion_log(log)["follower_ranges"] is None
+    rows = log.read_text().splitlines()
+    bounds = [[605, 3173], [1516, 3905], [747, 2954], [1374, 3736], [0, 4095]]
+    event = json.dumps({"event": "alignment", "follower_ranges": bounds})
+    rows.insert(1, event)
+    log.write_text("\n".join(rows))
+    assert collect.load_motion_log(log)["follower_ranges"] == bounds
+    rows.insert(2, event)
+    log.write_text("\n".join(rows))
+    with pytest.raises(ValueError, match="标定范围"):
+        collect.load_motion_log(log)
+
+
+@pytest.mark.parametrize("bad", [None, [[0, 4095]] * 4, [[0, 4096]] * 5, [[0, 0]] * 5, [[True, 4095]] * 5])
+def test_invalid_follower_ranges_are_not_used(recording, bad):
+    _, log = recording
+    rows = log.read_text().splitlines()
+    rows.insert(1, json.dumps({"event": "alignment", "follower_ranges": bad}))
+    log.write_text("\n".join(rows))
+    with pytest.raises(ValueError, match="标定范围"):
+        collect.load_motion_log(log)

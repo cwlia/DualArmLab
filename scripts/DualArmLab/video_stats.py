@@ -30,6 +30,32 @@ def _distribution(samples_ns: list[int]) -> str:
     return f"中位 {median(values) / 1e6:.1f} / P95 {p95 / 1e6:.1f} / 最大 {values[-1] / 1e6:.1f} ms"
 
 
+def _session_report(folder: Path, log: Path) -> None:
+    """带 video_id 的原始遥操日志使用与数据集完全相同的对齐和停机规则。"""
+    if __package__:
+        from . import manual_collect as m
+    else:
+        import manual_collect as m
+
+    data = m.compute_episode(folder, log)
+    qc = m.qc_episode(**data)
+    ctrl, align = qc["stats"]["control"], qc["stats"]["alignment"]
+    print(
+        f"控制 {ctrl['hz']:.2f} Hz  写入未成功 {ctrl['write_failed']} 周期  "
+        f"日志丢弃 {ctrl['dropped']} 条  30 Hz 空窗 {align['gap_windows']}"
+    )
+    for name in m.VIEWS:
+        ages = [getattr(row, name + "_age_ms") for row in data["rows"] if row.write_ok]
+        print(
+            f"{m.VIEW_LABELS[name]}  配对 {len(ages)}/{len(data['rows'])}  "
+            f"重复 {align['repeat_' + name]}  画面年龄 {_distribution([round(a * 1e6) for a in ages])}"
+        )
+    skew = [round(row.skew_ms * 1e6) for row in data["rows"] if row.write_ok]
+    print(f"同一观测时刻双摄时差  {_distribution(skew)}")
+    for issue in qc["hard_errors"] + qc["warnings"]:
+        print(f"[{issue['code']}] {issue['detail']}")
+
+
 def _alignment(stamps: dict[str, list[int]], log: Path) -> None:
     """每个数据窗只取首个控制周期。相机只可选该周期已经接收的帧。"""
     times: list[int] = []
@@ -103,4 +129,10 @@ def report(folder: Path, motion_log: Path | None = None) -> None:
     if motion_log:
         if not absolute:
             raise ValueError("旧录像仅有相对时间，无法与控制周期精确配对")
-        _alignment(stamps, motion_log)
+        with motion_log.open(encoding="utf-8") as stream:
+            first = next((json.loads(line) for line in stream if line.strip()), {})
+        if first.get("event") == "start" and first.get("source") == "teleop":
+            _session_report(folder, motion_log)
+        else:
+            print("旧日志统计，按每窗首周期配对，不作为导出依据")
+            _alignment(stamps, motion_log)
