@@ -28,6 +28,10 @@ def add_commands(parser: argparse.ArgumentParser) -> None:
     run = modes.add_parser("run", allow_abbrev=False, help="双摄与从臂，须输入确认口令才上力")
     for hardware in (preview, run):
         hardware.add_argument(
+            "--act-slots", action="store_true",
+            help="闭环 S 与原版 0704 空位取放，按 --blocks 处理 1–4 块。每块须确认 PICK。",
+        )
+        hardware.add_argument(
             "--show-top",
             action="store_true",
             help="共享主摄画面并显示盒口和方块。Q 只关窗口，终端 Ctrl+C 中止",

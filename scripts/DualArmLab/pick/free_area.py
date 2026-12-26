@@ -71,7 +71,7 @@ def rank_points(
     released: Sequence[tuple[float, float]],
     source: np.ndarray | None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """仅标定验证。先求所有观测共同认可的落点中心，再对可用点排序。"""
+    """先求所有观测共同认可的落点中心，再对可用点排序。"""
     if not areas or not rims:
         return np.empty((0, 2)), np.empty(0)
     points = areas[0].candidates()

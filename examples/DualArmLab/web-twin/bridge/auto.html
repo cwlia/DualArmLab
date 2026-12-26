@@ -56,6 +56,8 @@ section,aside,.stack{min-width:0}
 #detail{margin:9px 0 14px;color:var(--muted)}
 #error{color:var(--red);margin:10px 0}
 .pair{display:grid;grid-template-columns:1fr 1fr;gap:9px}
+#taskMode{font:inherit;color:var(--ink);border:1px solid #b7ceca;background:white;border-radius:9px;padding:8px 10px;min-height:42px;width:100%;margin:0 0 10px}
+#rescan{margin-top:9px;color:#904507}
 .primary{color:white;background:var(--teal);border-color:var(--teal)}
 .primary:enabled:hover{background:#056253}
 .wide{width:100%}
@@ -147,25 +149,33 @@ details{padding:12px 18px;border-top:1px solid var(--edge);color:var(--muted);fo
       <p id="detail">正在读取工位状态。</p>
       <div id="error" role="alert" hidden></div>
       <div class="row" style="justify-content:space-between;margin-bottom:8px">
-        <strong>双摄预检</strong>
+        <label for="taskMode"><strong>任务模式</strong></label>
         <button id="close" data-action="close" disabled>关闭预览</button>
       </div>
+      <select id="taskMode" autocomplete="off" disabled>
+        <option value="">单块 · 空盒</option>
+        <option value="1">空位取放 · 1 块</option>
+        <option value="2">空位取放 · 2 块</option>
+        <option value="3">空位取放 · 3 块</option>
+        <option value="4">空位取放 · 4 块</option>
+      </select>
       <div class="pair">
         <button class="primary" id="open" data-action="open" disabled>开启预览</button>
         <button id="scan" data-action="scan" disabled>重新识别</button>
       </div>
+      <p id="rescan" role="status" hidden>已切换任务，请重新识别并核对标记图。</p>
       <div class="group">
-        <div class="row" style="justify-content:space-between"><strong>单块任务</strong><span class="tag">C01 · ACT 0704</span></div>
-        <div class="pair">
+        <div class="row" style="justify-content:space-between"><strong id="taskTitle">单块任务</strong><span class="tag">C01 · ACT 0704</span></div>
+        <div class="pair" id="taskButtons">
           <button id="hover" data-action="hover" disabled>仅到 S 点</button>
           <button id="place" class="primary" data-action="place" disabled>完整取放</button>
         </div>
-        <small>仅到 S 点会停在方块上方。完整取放由 ACT 从 S 接管至 H，验抓通过后由程序放入盒中并撤离。</small>
+        <small id="taskHelp">仅到 S 点会停在方块上方。完整取放由 ACT 从 S 接管至 H，验抓通过后由程序放入盒中并撤离。</small>
       </div>
       <div class="group guide">
         <strong>现场终端确认</strong>
         <div>核对标记图并清空运动范围。按终端提示输入 <kbd>HOVER</kbd> 或 <kbd>PLACE</kbd>。</div>
-        <div>完整取放到 S 后，目视确认对中再输入 <kbd>PICK</kbd>。结束时按提示托稳从臂、避开夹口，再输入 <kbd>RELEASE</kbd>。</div>
+        <div>每次到 S 后，目视确认对中再输入 <kbd>PICK</kbd>。结束时按提示托稳从臂、避开夹口，再输入 <kbd>RELEASE</kbd>。</div>
       </div>
     </section>
     <section class="card records">
@@ -180,7 +190,7 @@ details{padding:12px 18px;border-top:1px solid var(--edge);color:var(--muted);fo
       <button id="zoom" aria-expanded="false" disabled>查看大图</button>
     </div>
     <div class="frame marked">
-      <div class="empty"><svg viewBox="0 0 48 48"><path d="M5 15V6h9m20 0h9v9M5 33v9h9m20 0h9v-9M24 12v24M12 24h24"/><circle cx="24" cy="24" r="8"/></svg><span>开启预览后会自动识别方块和投放区</span></div>
+      <div class="empty"><svg viewBox="0 0 48 48"><path d="M5 15V6h9m20 0h9v9M5 33v9h9m20 0h9v-9M24 12v24M12 24h24"/><circle cx="24" cy="24" r="8"/></svg><span>开启预览后，点「重新识别」检查目标和投放区</span></div>
       <img id="selection" alt="本次预检的选块与投放标记图" hidden>
     </div>
   </section>
@@ -196,6 +206,8 @@ const names = {
 const headers = {'X-Bridge':key}
 const actions = Array.from(document.querySelectorAll('button[data-action]'))
 const imageNames = ['top','wrist','selection']
+const singleHelp = $('taskHelp').textContent
+let changed = false
 let state = null, connected = false, busy = false, stopping = false, serial = 0
 let lastApplied = 0, lastHistory = '', imageEpoch = 0
 const requests = new Map(), urls = new Map()
@@ -208,11 +220,35 @@ function alertUser(message) {
   $('error').hidden = !message
 }
 function controls() {
+  const canScan = state?.can?.includes('scan')
+  $('taskMode').disabled = !connected || busy || stopping || !(canScan || state?.can?.includes('open'))
+  $('rescan').hidden = !changed || !canScan
   for (const button of actions) {
     const action = button.dataset.action
     const can = state?.can?.includes(action) === true
-    button.disabled = action === 'stop' ? !can || stopping : !can || busy || stopping || !connected
+    const needsPreview = button.id === 'hover' || button.id === 'place'
+    button.disabled = action === 'stop' ? !can || stopping :
+      !can || busy || stopping || !connected || needsPreview && (changed || $('selection').hidden)
   }
+}
+function chooseMode(n) {
+  $('taskMode').value = n
+  $('open').dataset.action = n ? 'open_slots' : 'open'
+  $('scan').dataset.action = n ? 'scan_slots_'+n : 'scan'
+  $('place').dataset.action = n ? 'place_slots_'+n : 'place'
+  $('hover').hidden = !!n
+  $('taskButtons').classList.toggle('pair',!n)
+  $('place').classList.toggle('wide',!!n)
+  write('taskTitle',n ? '空位取放' : '单块任务')
+  write('place',n ? '取放 '+n+' 块' : '完整取放')
+  write('taskHelp',n ? '首块见标记图，后续逐块重选。盒内计数不清时记待核对，有可信空位可继续下一块。' : singleHelp)
+}
+$('taskMode').onchange = () => {
+  chooseMode($('taskMode').value)
+  changed = state?.state !== 'idle'
+  imageEpoch++
+  clearImage('selection')
+  controls()
 }
 function warn() {
   const messages = []
@@ -241,7 +277,7 @@ function clearImage(name) {
   }
 }
 async function image(name) {
-  if (requests.has(name) || !connected || !state?.images?.[name]) return
+  if (requests.has(name) || !connected || !state?.images?.[name] || name === 'selection' && changed) return
   const controller = new AbortController()
   requests.set(name,controller)
   const timeout = setTimeout(() => controller.abort(),2000)
@@ -265,6 +301,7 @@ async function image(name) {
     if (name === 'selection') {
       $('zoom').disabled = false
       img.parentElement.classList.add('loaded')
+      controls()
     } else {
       $(name+'Signal').className = 'signal on'
       write(name+'Signal','已连接')
@@ -294,6 +331,7 @@ function render(data,id) {
   if (state && data.session === state.session && data.revision < state.revision) return
   lastApplied = id
   const reset = !state || data.session !== state.session
+  const returned = data.state === 'idle' && state?.state !== 'idle'
   const newImage = reset || data.folder !== state.folder || data.revision !== state.revision
   state = data
   connected = true
@@ -327,7 +365,11 @@ function render(data,id) {
       list.append(li)
     }
   }
-  if (reset) imageEpoch++
+  if (newImage) imageEpoch++
+  if (returned) {
+    changed = false
+    chooseMode('')
+  }
   for (const name of imageNames) {
     if (reset || !data.images?.[name] || name === 'selection' && newImage) clearImage(name)
     if (data.images?.[name] && !urls.has(name)) image(name)
@@ -378,6 +420,7 @@ async function send(action) {
     const data = await request(action,'POST',stop ? 2500 : 12000,{
       'X-Session':state.session,'X-Revision':String(state.revision)
     })
+    if (action === $('scan').dataset.action) changed = false
     render(data,id)
   } catch (error) {
     if (id >= lastApplied || stop || !stopping) {

@@ -15,10 +15,11 @@ from ..hover_vision import SIDE_MM
 from ..interface import FPS, action_request
 from .aligned import AlignedDriver
 from .hover_loop import TOLERANCE_MM, refine
+from .orientation import YAW_AT_S, GraspWindow, edge_error
 from .plan import MIN_GAP, PICK_Z, Path, Planner, Route, Until, _jaw, check_drop_height
 from .policy import ACT, settle_offset
 from .scene import Scene, detect_rim, distance, match
-from .validation import ValidationScene
+from .validation import SlotScene, ValidationScene
 from .verify import GripJudge, check_hold, visual_lift, wrist_consistent
 
 if TYPE_CHECKING:
@@ -56,11 +57,14 @@ class Options:
     retries: int = 0
     seconds: int = 25
     refine_s: bool = False
+    act_slots: bool = False
 
     def __post_init__(self) -> None:
         if not 1 <= self.blocks <= 4 or self.retries not in (0, 1) or not 1 <= self.seconds <= 60:
             raise ValueError("支持 1–4 块、0 或 1 次补抓、1–60 秒抓取时间")
-        if self.refine_s and (self.blocks != 1 or self.retries):
+        if self.act_slots and (not self.refine_s or self.until != "place" or self.retries):
+            raise ValueError("ACT 空位取放需要闭环 S、装盒模式且不能补抓")
+        if self.refine_s and not self.act_slots and (self.blocks != 1 or self.retries):
             raise ValueError("S 纠偏仅支持单块悬停或单次 ACT 抓放，不补抓")
         if self.until not in ("hover", "grasp", "place"):
             raise ValueError("未知任务终点")
@@ -76,6 +80,8 @@ class Options:
             not isinstance(driver, AlignedDriver) or driver.arm is not planner.arm or driver.active
         ):
             raise ValueError("闭环抓取需要已绑定本机且尚未接管的增量 ACT")
+        if self.act_slots and ("frame_shift_mm" in driver.spec or "controller_table_mm" in driver.spec):
+            raise ValueError("空位取放要求原版 0704 模型")
 
 
 @dataclass
@@ -97,6 +103,82 @@ def retry_target(old: Scene, new: Scene, target: Cube) -> Cube:
         raise ValueError("补抓目标不唯一或已移动过远")
     match([c for c in old.outside if c is not target], [c for c in new.outside if c is not options[0]], 4)
     return options[0]
+
+
+@dataclass
+class _J3Tracking:
+    """仅在闭环 S 后的低位换向阶段，给增量 ACT 加有界的单向跟随修正。"""
+
+    applied_deg: float = 0.0
+    consecutive: int = 0
+    stamp: int = 0
+
+    def reference(self, command: np.ndarray) -> np.ndarray:
+        # 从已接受命令中去掉上次的跟随修正，避免下一次增量 IK 吸收它并带偏其它关节。
+        nominal = command.copy()
+        nominal[2] += self.applied_deg
+        return nominal
+
+    def correct(self, task: Task, raw: np.ndarray, scene: Scene, target: Cube) -> np.ndarray:
+        # 原始动作、沿用既有补偿的动作、新增补偿的动作都必须通过同一套保护。
+        request = task._request(raw, scene, target)
+        if self.applied_deg:
+            shifted = raw.copy()
+            shifted[2] -= self.applied_deg
+            request = task._request(shifted, scene, target)
+        fb = task.io.feedback
+        if fb.state_ns <= self.stamp:
+            raise ValueError("ACT 抓取 J3 纠偏反馈未更新")
+        self.stamp = fb.state_ns
+        actual = fb.state
+        arm = task.planner.arm
+        tips = arm.forward(actual)
+        low = float(tips[:, 2].min())
+        # 只跟踪上一帧的标称角。标定角只在运动学中使用。
+        reference = float(self.reference(task.command)[2])
+        error = float(actual[2]) - reference
+        if low > PICK_Z or error <= 0.25 or request[2] > task.command[2]:
+            self.consecutive = 0
+            return request
+        self.consecutive += 1
+        if self.consecutive < 2:
+            return request
+        step = min(0.15, 0.25 * error, 3.0 - self.applied_deg)
+        candidate = request.copy()
+        candidate[2] -= step
+        if actual[2] - candidate[2] > 6.0:
+            raise ValueError("ACT 抓取 J3 纠偏跟随差过大，停止追加动作")
+        if step <= 1e-9:
+            return request
+        # 分别以实测姿态和本帧请求检查修正方向，不能靠压低任何一指来跟随。
+        observed = actual.copy()
+        observed[2] -= step
+        geometry = request.copy()
+        geometry[5] = actual[5]
+        corrected = geometry.copy()
+        corrected[2] -= step
+        nominal = arm.forward(geometry)
+        if (
+            low >= nominal[:, 2].min()
+            or np.any(arm.forward(observed)[:, 2] <= tips[:, 2])
+            or np.any(arm.forward(corrected)[:, 2] <= nominal[:, 2])
+        ):
+            return request
+        # 原始请求及反馈已过检查。修正后再走相同检查，速度余量不足时保留原动作。
+        accepted = task._request(candidate, scene, target)
+        if not np.allclose(accepted, candidate, rtol=0, atol=1e-9):
+            return request
+        self.applied_deg += step
+        task.io.event(
+            "J3_refine",
+            reference_deg=reference,
+            error_deg=error,
+            low_mm=low - TABLE_Z,
+            step_deg=-step,
+            total_deg=-self.applied_deg,
+            command_deg=float(accepted[2]),
+        )
+        return accepted
 
 
 class Task:
@@ -144,7 +226,7 @@ class Task:
                 self.held = None
                 self.wrist_reference = None
             self.io.event("phase", phase=path.phase, frames=len(path.q))
-            guard_drop = isinstance(scene, ValidationScene) and path.phase == "lower"
+            guard_drop = isinstance(scene, SlotScene) and path.phase == "lower"
             if guard_drop:
                 check_drop_height(self.planner.arm.forward(self.io.feedback.state), scene)
             for q in path.q:
@@ -191,7 +273,7 @@ class Task:
             reasons.append(f"距框内已有块中心 {nearest:.1f} mm，要求至少 {OCCUPIED_GAP_MM:g} mm")
         if not low <= height <= high:
             reasons.append(f"高于框沿 {height:.1f} mm，允许 {low:g}–{high:g} mm")
-        if isinstance(scene, ValidationScene):
+        if isinstance(scene, SlotScene):
             if not scene.safe_slot(actual, release=True):
                 reasons.append("实测落点缺少可信空位或距框边过近")
             try:
@@ -268,6 +350,8 @@ class Task:
         # 保存 S 图像、重置模型和等待首次推理时，反馈可能已变化。
         fb = self.io.feedback
         delta = self.centre() - target.top_mm
+        if self.options.act_slots and abs(edge_error(self.planner.arm.forward(fb.state), target)) > YAW_AT_S:
+            raise ValueError("S 点实测对边偏差过大，禁止 ACT 接管")
         error = float(np.linalg.norm(delta - [0, 0, TRIAL_GAP_MM]))
         if not np.isfinite(error) or error > TOLERANCE_MM or not s_handoff.accepts(
             delta[2], np.linalg.norm(delta[:2]), fb.state[5],
@@ -277,8 +361,10 @@ class Task:
 
     def _grasp(self, scene: Scene, route: Route) -> bool:
         waiting_first = self.options.refined_grasp
+        tracking = _J3Tracking() if waiting_first else None
         if waiting_first:
             self._check_refined_start(route.target)
+        window = GraspWindow(route.target, TABLE_Z) if self.options.act_slots else None
         judge = GripJudge()
         self.counts.attempts += 1
         self.io.event("takeover", driver=self.driver.name, attempt=self.counts.attempts)
@@ -287,6 +373,8 @@ class Task:
         result = None
         closing = False
         try:
+            if window is not None:
+                self.driver.window = window
             for _ in range(self.options.seconds * FPS):
                 if time.monotonic() >= deadline:
                     break
@@ -298,19 +386,38 @@ class Task:
                 if result is not None:
                     break
                 if isinstance(self.driver, ACT):
-                    raw = self.driver.step(feedback, view, previous=self.command.copy())
+                    previous = tracking.reference(self.command) if tracking else self.command.copy()
+                    raw = self.driver.step(feedback, view, previous=previous)
                 else:
                     raw = self.driver.step(feedback, view)
                 if raw is not None:
                     waiting_first = False
                 if raw is not None and isinstance(self.driver, ACT) and self.driver.last_input:
-                    self.io.event("prediction", **self.driver.last_input, action=raw.tolist())
-                request = self._request(self.command if raw is None else raw, scene, route.target)
+                    details = self.driver.last_input.copy()
+                    if tracking:
+                        details.update(
+                            previous_accepted=self.command.tolist(), j3_trim_deg=-tracking.applied_deg
+                        )
+                    self.io.event("prediction", **details, action=raw.tolist())
+                if tracking is not None and raw is not None:
+                    request = tracking.correct(self, raw, scene, route.target)
+                else:
+                    request = self._request(self.command if raw is None else raw, scene, route.target)
+                if window and not closing and window.closing:
+                    points = self.planner.arm.forward(feedback.state)
+                    self.io.event("G", low_mm=float(points[:, 2].min() - TABLE_Z),
+                                  centre_mm=points.mean(axis=0).tolist(),
+                                  yaw_error_deg=edge_error(points, route.target), blocked=window.blocked)
+                    closing = True
                 if not closing and self.driver.name == "scripted":
                     closing = self._check_alignment(route.target, request)
                 self._tick("pick", request, raw)
         finally:
+            if window is not None:
+                self.driver.window = None
             self.io.compute(self.driver.stop)
+            if window is not None:
+                self.io.event("grasp_window", blocked=window.blocked, braking=window.braking, closing=window.closing)
         if result is None:
             raise ValueError("抓取超时，未确认抬稳")
         self.io.event(
@@ -348,6 +455,13 @@ class Task:
     def _attempt(self, scene: Scene, route: Route) -> tuple[Scene, Route]:
         for retry in range(self.options.retries + 1):
             self.io.event("target", cube_mm=route.target.top_mm.tolist(), retry=retry, score=route.score)
+            if self.options.act_slots:
+                self.io.event(
+                    "slot", number=self.counts.attempts + 1, slot_mm=route.slot.tolist(),
+                    turn_frames=route.turn_frames, yaw_deg=route.target.yaw_deg,
+                    cube_mm=route.target.top_mm.tolist(), count_reliable=scene.count_reliable,
+                    inside=len(scene.inside), outside=len(scene.outside),
+                )
             self._follow(route.approach, scene)
             if self.options.refine_s:
                 refine(self, scene, route.target)
@@ -361,8 +475,13 @@ class Task:
                 target_opening=self.planner.opening,
             ):
                 raise ValueError("悬停反馈未满足接手条件")
+            orientation = {}
+            if self.options.act_slots:
+                self._check_refined_start(route.target)
+                tips = self.planner.arm.forward(self.io.feedback.state)
+                orientation = dict(yaw_deg=route.target.yaw_deg, yaw_error_deg=edge_error(tips, route.target))
             self.io.event(
-                "S",
+                "S", **orientation,
                 actual_mm=actual.tolist(),
                 opening=float(self.io.feedback.state[5]),
                 relative_to_top_mm=delta.tolist(),
@@ -446,6 +565,8 @@ class Task:
 
     def run(self, scene: Scene, first: Route) -> Counts:
         route = first
+        if self.options.act_slots != (type(scene) is SlotScene):
+            raise ValueError("任务与 ACT 空位场景模式不一致")
         if isinstance(scene, ValidationScene) and (
             self.driver.name != "scripted" or self.options.until != "place"
         ):
@@ -455,6 +576,9 @@ class Task:
         for index in range(self.options.blocks):
             if index:
                 scene, route = self._replan(scene)
+            if self.options.act_slots:
+                if route.slot is None or type(scene) is not SlotScene:
+                    raise ValueError("ACT 空位取放缺少可信的预定落点")
             scene, route = self._attempt(scene, route)
             if self.options.until != "place":
                 break
@@ -481,7 +605,7 @@ class Task:
             if rim is None:
                 raise ValueError("H 位无法复核盒口，保持夹持")
             scene.rim.check(rim)
-            if isinstance(scene, ValidationScene):
+            if isinstance(scene, SlotScene):
                 from .free_area import measure
 
                 area = self.io.compute(partial(measure, self.io.camera, [view.top[:, :, ::-1]], [rim]))
@@ -491,9 +615,9 @@ class Task:
             for _ in range(FPS):
                 self._tick("observe", self.command)
             fresh = self.io.scan(self.options.until)
-            if isinstance(scene, ValidationScene):
-                if not isinstance(fresh, ValidationScene) or self.release_xy is None:
-                    raise ValueError("缺少验证复拍或释放位置")
+            if isinstance(scene, SlotScene):
+                if type(fresh) is not type(scene) or self.release_xy is None:
+                    raise ValueError("缺少空位复拍或释放位置")
                 fresh, block = scene.after_release(fresh, route.target, self.release_xy)
                 if block is None:
                     self.io.event(

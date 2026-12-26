@@ -12,10 +12,11 @@ import threading
 import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
 
-from auto_control import CONFIG, LOGS, TIMEOUT, read, write
+from auto_control import CONFIG, LOGS, SLOT_PLACES, SLOT_SCANS, TIMEOUT, read, write
 
 LAB = Path(__file__).resolve().parents[4]
 sys.path[:0] = [str(LAB), str(LAB / "src")]
@@ -27,6 +28,7 @@ class Panel:
         self.folder = None
         self.job = self.history = ""
         self.power_possible = False
+        self.slots = self.confirmed = self.unverified = 0
 
     def check(self):
         if (self.root / "stop").exists():
@@ -41,6 +43,10 @@ class Panel:
     def notify(self, state, detail, phase="", *, modes=(), done=False):
         if state in ("running", "holding") and phase != "recheck":
             self.power_possible = True
+        if self.slots and state in ("running", "confirm", "holding"):
+            self.confirmed += phase == "placed"
+            self.unverified += phase == "placement_unverified"
+            detail = f"{detail}\n计划 {self.slots} 块 · 已确认 {self.confirmed} · 待核对 {self.unverified}"
         write(self.root / "state.json", dict(
             state=state, detail=detail, phase=phase, modes=modes, job=self.job, done=done,
             folder=str(self.folder or LOGS), history=self.history,
@@ -136,6 +142,22 @@ def hardware(config, profile):
 def compare(reference, now):
     if not reference or reference["camera"] != now["camera"]:
         raise ValueError("请先重新识别本轮工位")
+    old, new = reference["options"], now["options"]
+    if old.get("act_slots") or new.get("act_slots"):
+        if old != new or new["until"] != "place":
+            raise ValueError("空位取放任务已变化，请重新识别")
+        from scripts.DualArmLab.pick.orientation import check_yaws
+
+        check_yaws(reference.get("target_yaw_deg"), now.get("target_yaw_deg"))
+        # Scores and numbering can change between previews. Match the physical blocks instead.
+        remaining = [c["cube_mm"] for c in now["candidates"]]
+        if len(remaining) != len(reference["candidates"]) or len(remaining) < new["blocks"]:
+            raise ValueError("盒外方块数量变化，请重新识别")
+        for candidate in reference["candidates"]:
+            hits = [p for p in remaining if math.dist(candidate["cube_mm"], p) <= 2]
+            if len(hits) != 1:
+                raise ValueError("盒外方块位置变化或关联不唯一，请重新识别")
+            remaining.remove(hits[0])
     if any(abs(a - b) > 2 for a, b in zip(reference["start"], now["start"], strict=True)):
         raise ValueError("预检后从臂起点变化，请重新识别")
     if math.dist(reference["target_mm"], now["target_mm"]) > 2:
@@ -144,6 +166,56 @@ def compare(reference, now):
         not reference["release_xy_mm"] or math.dist(reference["release_xy_mm"], now["release_xy_mm"]) > 2
     ):
         raise ValueError("盒子或投放点变化，请重新识别")
+
+
+def lock_preview(scene, reference, slots):
+    """Only the already displayed B can enter the second preflight. Recompute its clearance."""
+    import numpy as np
+
+    if not reference or not reference.get("act_slots") or reference["options"].get("blocks") != slots:
+        raise ValueError("缺少对应数量的空位预检，请重新识别")
+    colour = reference.get("rim_colour")
+    rim = np.asarray(reference.get("rim_mm"), dtype=float)
+    point = np.asarray(reference.get("release_xy_mm"), dtype=float)
+    if (
+        scene.rim is None or colour not in ("blue", "white") or rim.shape != (4, 2)
+        or point.shape != (2,) or not np.isfinite(rim).all() or not np.isfinite(point).all()
+    ):
+        raise ValueError("预检盒沿或落点缺失，请重新识别")
+    scene.rim.check(replace(scene.rim, xy=rim, blue=colour == "blue"))
+    if not scene.safe_slot(point):
+        raise ValueError("预检落点净空不足，请重新识别")
+    return replace(scene, preferred_slot=tuple(point.tolist()))
+
+
+def result_detail(result: dict, action: str) -> str:
+    if not result.get("stop", {}).get("torque_release_verified"):
+        raise RuntimeError("未收到卸力回执，请现场核对设备")
+    if not result.get("session_completed") or result.get("task_error"):
+        raise RuntimeError("流程未完成，请核对日志")
+    if action == "hover":
+        return "已完成 S 悬停，已确认卸力"
+    placed = result.get("counts", {}).get("placed")
+    if action == "place":
+        if placed != 1:
+            raise RuntimeError("没有单块入盒成功记录")
+        return "已验收入盒，已确认卸力"
+    requested = SLOT_PLACES[action]
+    unknown = result.get("unverified")
+    config = result.get("config", {})
+    if (
+        not config.get("act_slots")
+        or config.get("blocks") != requested
+        or type(placed) is not int
+        or type(unknown) is not int
+        or min(placed, unknown) < 0
+        or placed + unknown != requested
+        or result.get("reviewed_releases") != requested
+    ):
+        raise RuntimeError("空位取放计数不完整，请核对日志")
+    if unknown:
+        return f"计划 {requested} 块，确认入盒 {placed} 块，待核对 {unknown} 块。已确认卸力"
+    return f"已确认全部 {requested} 块入盒，已确认卸力"
 
 
 def mark(panel, folder):
@@ -156,7 +228,9 @@ def mark(panel, folder):
             write(panel.root / "selection.jpg", buf.tobytes())
 
 
-def prepare(follower, arm, cameras, calibration, panel, mode, pool, engine, *, preview=False):
+def prepare(
+    follower, arm, cameras, calibration, panel, mode, pool, engine, *, preview=False, slots=0, reference=None
+):
     import cv2
     import numpy as np
     from scripts.DualArmLab import devices, executor, hover_trial, teleop_guard
@@ -194,7 +268,9 @@ def prepare(follower, arm, cameras, calibration, panel, mode, pool, engine, *, p
         driver = cli.Scripted()
     low = float(robot.forward(q, require_down=False)[:, 2].min())
     contact_z = low if abs(low - hover_trial.TABLE_Z) <= 5 else None
-    options = cli.Options(until=mode, blocks=1, retries=0, seconds=25, refine_s=True)
+    options = cli.Options(
+        until=mode, blocks=slots or 1, retries=0, seconds=25, refine_s=True, act_slots=bool(slots)
+    )
     frames = live.fresh_frames(cameras)
     for index, image in enumerate(frames):
         if not cv2.imwrite(str(folder / f"scan_{index}.png"), image):
@@ -202,8 +278,10 @@ def prepare(follower, arm, cameras, calibration, panel, mode, pool, engine, *, p
     panel.check()
     try:
         scene = cli._selection(camera, frames, height, options, folder)
-        if len(scene.outside) != 1 or scene.inside or scene.unresolved:
+        if not slots and (len(scene.outside) != 1 or scene.inside or scene.unresolved):
             raise ValueError("请在盒外只放一个黑块，并清空投放盒")
+        if slots and not preview:
+            scene = lock_preview(scene, reference, slots)
         route = cli._preview(planner, camera, q, scene, frames[-1], options, folder, contact_z)
     finally:
         mark(panel, folder)
@@ -239,6 +317,10 @@ def run(panel):
         print("预览已打开，请在孪生页面操作。关闭页面会停止当前请求。", flush=True)
         time.sleep(3.5)
         action = "scan"
+        if (panel.root / "manual_scan").exists():
+            panel.check()
+            panel.notify("preview", "请核对双摄和取放数量，点「重新识别」检查目标与盒内空位。")
+            action = panel.command()
         while True:
             panel.check()
             panel.folder = LOGS / core.stamp()
@@ -246,22 +328,31 @@ def run(panel):
             (panel.root / "selection.jpg").unlink(missing_ok=True)
             panel.notify("scanning", "正在重新检查从臂、方块和路径")
             try:
-                if action != "scan" and action not in modes:
+                scanning = action == "scan" or action in SLOT_SCANS
+                slots = SLOT_SCANS.get(action, SLOT_PLACES.get(action, 0))
+                if not scanning and action not in modes:
                     raise ValueError("本轮没有通过相应的预检")
-                if action == "place" and engine is None:
+                if not scanning and action != "hover" and engine is None:
                     panel.notify("scanning", "正在加载原版 0704 并检验推理时延")
                     engine = aligned.load_aligned(calibration[2], "cuda", pool).engine
                 panel.check()
                 with devices.open_follower(cfg) as follower:
-                    if action == "scan":
+                    if scanning:
                         modes = []
                         reference = None
                         try:
                             reference = prepare(follower, arm, cameras, calibration, panel,
-                                                "place", pool, engine, preview=True)
-                            modes = ["hover", "place"]
-                            detail = "已识别单块和空盒。请核对绿圈、投放点 B 和现场净空。"
+                                                "place", pool, engine, preview=True, slots=slots)
+                            if slots:
+                                modes = [f"place_slots_{slots}"]
+                                detail = (f"计划空位取放 {slots} 块。请核对首块、落点 B 和现场净空。"
+                                          "后续逐块重新选点，每次到 S 均需现场确认。")
+                            else:
+                                modes = ["hover", "place"]
+                                detail = "已识别单块和空盒。请核对绿圈、投放点 B 和现场净空。"
                         except ValueError as exc:
+                            if slots:
+                                raise
                             # 悬停另作独立预检，绝不以悬停结果授权入盒。
                             panel.check()
                             failed = panel.folder
@@ -280,9 +371,15 @@ def run(panel):
                         panel.record(detail)
                         panel.notify("ready", detail, modes=modes)
                     else:
-                        kwargs = prepare(follower, arm, cameras, calibration, panel, action, pool, engine)
+                        mode = "place" if slots else action
+                        kwargs = prepare(follower, arm, cameras, calibration, panel, mode, pool, engine,
+                                         slots=slots, reference=reference)
                         compare(reference, read(panel.folder / "preview.json"))
                         panel.check()
+                        panel.slots = slots
+                        if slots:
+                            print(f"本轮空位取放 {slots} 块。每次到 S 均需确认。"
+                                  "计不清新增块时记待核对，仍可能继续下一块。", flush=True)
                         print("请核对网页标记图、空爪、盒沿高度、线缆、人员净空及断电条件。"
                               "主摄复位后未重新实测，不能仅凭预览认定已对中。", flush=True)
                         modes = []
@@ -290,14 +387,8 @@ def run(panel):
                         result = read(panel.folder / "result.json")
                         if not result and not (panel.folder / "recheck.json").exists():
                             detail = "已取消，未上力。请重新识别。"
-                        elif not result.get("stop", {}).get("torque_release_verified"):
-                            raise RuntimeError("未收到卸力回执，请现场核对设备")
-                        elif not result.get("session_completed"):
-                            raise RuntimeError("流程未完成，请核对日志")
-                        elif action == "place" and result["counts"]["placed"] != 1:
-                            raise RuntimeError("没有单块入盒成功记录")
                         else:
-                            detail = ("已验收入盒" if action == "place" else "已完成 S 悬停") + "，已确认卸力"
+                            detail = result_detail(result, action)
                         panel.record(detail)
                         if not result:
                             panel.notify("preview", detail)

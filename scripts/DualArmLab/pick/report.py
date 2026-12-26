@@ -60,6 +60,7 @@ def summarize(path: Path) -> dict:
                             prior = current[key]
                             current[key] = row[field] if prior is None else extreme(prior, row[field])
                 elif event in (
+                    "slot",
                     "S",
                     "takeover",
                     "G",
@@ -79,7 +80,7 @@ def summarize(path: Path) -> dict:
         config and counts and stop.get("dropped") == 0 and stop.get("reason") == "正常退出" and not failure
     )
     verification = {}
-    if config.get("validation"):
+    if config.get("validation") or config.get("act_slots"):
         unverified = sum("placement_unverified" in r for r in records)
         confirmed = counts.get("placed", 0)
         total = confirmed + unverified

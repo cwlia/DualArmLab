@@ -98,10 +98,20 @@ def check_burst(rims: Sequence[Rim]) -> None:
 
 
 @dataclass(frozen=True)
-class ValidationScene(Scene):
+class SlotScene(Scene):
+    """按空白区选择落点。ACT 沿用正式框沿、已知块间距和设备保护。"""
+
     areas: tuple[free_area.FreeArea, ...] = ()
     released: tuple[tuple[float, float], ...] = ()
     count_reliable: bool = True
+    prior_inside: tuple[Cube, ...] = ()
+    preferred_slot: tuple[float, float] | None = None
+    # 本批无法稳定关联的框内观测只用于避让，绝不参与新增块计数。
+    unmatched_inside: tuple[Cube, ...] = ()
+
+    @property
+    def _occupied(self) -> tuple[Cube, ...]:
+        return self.inside + self.unmatched_inside + self.prior_inside
 
     @property
     def inside_label(self) -> str:
@@ -111,7 +121,7 @@ class ValidationScene(Scene):
 
     def require_resolved(self) -> None:
         if self.obstacles:
-            raise ValueError("框外有未确认的方块轮廓，暂停验证")
+            raise ValueError("框外有未确认的方块轮廓，暂停空位规划")
 
     def safe_slot(self, point: np.ndarray, *, release: bool = False) -> bool:
         edge = free_area.RIM_RELEASE_MM if release else free_area.RIM_PLAN_MM
@@ -120,11 +130,35 @@ class ValidationScene(Scene):
             and np.isfinite(point[:2]).all()
             and all(r.clearance(point) >= edge for r in self.rims)
             and all(a.clearance(point) >= free_area.CORE_MM for a in self.areas)
+            and (
+                isinstance(self, ValidationScene)
+                or all(
+                    np.linalg.norm(point[:2] - c.top_mm[:2]) >= (28 if release else 31)
+                    for c in self._occupied
+                )
+            )
         )
+
+    def _available(self, source: np.ndarray | None) -> tuple[np.ndarray, np.ndarray]:
+        points, scores = free_area.rank_points(self.areas, self.rims, self.released, source)
+        if not isinstance(self, ValidationScene):
+            for cube in self._occupied:
+                keep = np.linalg.norm(points - cube.top_mm[:2], axis=1) >= 31
+                points, scores = points[keep], scores[keep]
+        return points, scores
 
     def ranked_slots(self, source: np.ndarray | None = None) -> list[tuple[np.ndarray, float]]:
         """保留不同位置的备选点，避免逆解失败时连续试同一小片区域。"""
-        points, scores = free_area.rank_points(self.areas, self.rims, self.released, source)
+        points, scores = self._available(source)
+        if type(self) is SlotScene and self.rim is not None and len(self.outside) > 1 and len(points):
+            # 多块时首块压在中心可能让剩余空位全落入间距禁区。只在已通过净空的
+            # 点中优先靠近四个分区的中心。后续每轮仍按实拍重新评分，不预定空位。
+            corners = self.rim.xy
+            # 82 mm 短边上相隔约 35 mm，保留约 4 mm 的落点偏差余量。
+            middle = corners.mean(axis=0)
+            centres = middle + 0.43 * (corners - middle)
+            distance = np.linalg.norm(points[:, None] - centres, axis=2).min(axis=1)
+            scores = scores + 0.6 * np.maximum(0, 1 - distance / 20)
         ranked = []
         for _ in range(12):
             if not len(points):
@@ -139,6 +173,11 @@ class ValidationScene(Scene):
         return ranked
 
     def slots(self, source: np.ndarray | None = None) -> list[np.ndarray]:
+        if self.preferred_slot is not None:
+            point = np.asarray(self.preferred_slot, dtype=float)
+            if type(self) is not SlotScene or point.shape != (2,) or not self.safe_slot(point):
+                raise ValueError("预览落点 B 不再满足净空，请重新识别")
+            return [point]
         return [p for p, _ in self.ranked_slots(source)]
 
     def show_area(self, image: np.ndarray, camera) -> np.ndarray:
@@ -147,7 +186,7 @@ class ValidationScene(Scene):
         view = image.copy()
         if self.rim is None or not self.areas:
             return view
-        safe, _ = free_area.rank_points(self.areas, self.rims, self.released, None)
+        safe, _ = self._available(None)
         if len(safe):
             uv = project(camera, safe, camera.table_d_m * 1000 + self.rim.height_mm)
             x, y = np.rint(uv).astype(int).T
@@ -155,22 +194,30 @@ class ValidationScene(Scene):
             view[y[valid], x[valid]] = [120, 235, 90]
         return view
 
-    def remember(self, old: ValidationScene, release: np.ndarray | None = None) -> ValidationScene:
+    def remember(self, old: SlotScene, release: np.ndarray | None = None) -> SlotScene:
         points = old.released
         if release is not None:
             points += (tuple(map(float, release[:2])),)
             # 松爪后场景已改变，新一轮采用新拍的占用图。上一轮的实测松爪点只参与分散评分。
-            return replace(self, released=points)
-        return replace(self, released=points, areas=self.areas + old.areas)
+            return replace(self, released=points, prior_inside=(), preferred_slot=None)
+        return replace(
+            self, released=points, areas=self.areas + old.areas,
+            prior_inside=old._occupied,
+        )
 
-    def recheck(self, fresh: ValidationScene, route: Route) -> ValidationScene:
+    def recheck(self, fresh: SlotScene, route: Route) -> SlotScene:
+        if type(fresh) is not type(self):
+            raise ValueError("复拍模式与空位预检不一致")
         self.require_resolved()
         fresh.require_resolved()
         self.check_rim(fresh)
         matched = match(self.outside, fresh.outside)
         target = matched[self.number(route.target) - 1]
         combined = fresh.remember(self)
-        combined = replace(combined, outside=self.outside, extra_rims=fresh.extra_rims + self.rims)
+        combined = replace(
+            combined, outside=self.outside, extra_rims=fresh.extra_rims + self.rims,
+            preferred_slot=self.preferred_slot,
+        )
         if (
             -combined.rim_clearance(target.top_mm) < MIN_GAP
             or -combined.rim_clearance(route.target.top_mm) < MIN_GAP
@@ -187,9 +234,11 @@ class ValidationScene(Scene):
         return combined
 
     def after_release(
-        self, fresh: ValidationScene, target: Cube, release: np.ndarray
-    ) -> tuple[ValidationScene, Cube | None]:
+        self, fresh: SlotScene, target: Cube, release: np.ndarray
+    ) -> tuple[SlotScene, Cube | None]:
         """外部物体移动、落在桌上仍停止。只有框内计数缺证据时才允许继续。"""
+        if type(fresh) is not type(self):
+            raise ValueError("复拍模式与空位预检不一致")
         self.require_resolved()
         fresh.require_resolved()
         self.check_rim(fresh)
@@ -211,12 +260,18 @@ class ValidationScene(Scene):
         return following, added[0]
 
 
-def build_scene(camera, frames, groups, rims, obstacles) -> ValidationScene:
+@dataclass(frozen=True)
+class ValidationScene(SlotScene):
+    """独立脚本标定验证，允许局部重叠，不能交给 ACT。"""
+
+
+def build_scene(camera, frames, groups, rims, obstacles, *, act_slots=False) -> SlotScene:
     """框外仍须全帧一一匹配。框内即使无法稳定计数，也保留每帧的占用证据。"""
     reference = rims[0].xy
     median = np.median([_align(r.xy, reference) for r in rims], axis=0)
     best = min(rims, key=lambda r: np.linalg.norm(_align(r.xy, reference) - median))
     outside, inside = [], []
+    unmatched = []
     uncertain = False
     for group in groups:
         table, box = [], []
@@ -225,8 +280,10 @@ def build_scene(camera, frames, groups, rims, obstacles) -> ValidationScene:
             if min(margins) >= SIDE_MM / 2:
                 box.append(cube)
             elif min(margins) >= 0:
-                # 在所有框口内但贴边的轮廓只影响计数，空位仍取自六张原图。
+                # 贴边的中心不能计数，ACT 仍须避让。
                 uncertain = True
+                if act_slots:
+                    unmatched.append(cube)
             elif max(margins) < -SIDE_MM:
                 table.append(cube)
             else:
@@ -258,9 +315,14 @@ def build_scene(camera, frames, groups, rims, obstacles) -> ValidationScene:
         counted = stable_cubes(inside)
     except ValueError:
         counted, reliable = (), False
-    return ValidationScene(
+        if act_slots:
+            # 任一块漏检都会使整批匹配失败，保留各帧看到的中心，避免连带丢失其它块的净空。
+            unmatched.extend(cube for row in inside for cube in row)
+    scene_type = SlotScene if act_slots else ValidationScene
+    return scene_type(
         outside=confirmed,
         inside=counted,
+        unmatched_inside=tuple(unmatched),
         rim=best,
         extra_rims=tuple(r for r in rims if r is not best),
         unresolved=tuple(regions.values()),
