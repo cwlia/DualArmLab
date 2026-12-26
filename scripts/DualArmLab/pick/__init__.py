@@ -26,6 +26,12 @@ def add_commands(parser: argparse.ArgumentParser) -> None:
     scan.add_argument("--image", type=Path, help="只使用离线主摄原图，不打开设备")
     preview = modes.add_parser("preview", allow_abbrev=False, help="双摄与从臂只读预检，按现场停放位置规划")
     run = modes.add_parser("run", allow_abbrev=False, help="双摄与从臂，须输入确认口令才上力")
+    for hardware in (preview, run):
+        hardware.add_argument(
+            "--show-top",
+            action="store_true",
+            help="共享主摄画面并显示盒口和方块。Q 只关窗口，终端 Ctrl+C 中止",
+        )
     run.add_argument("--execute", action="store_true", required=True, help="明确请求真机运动，仍需现场确认")
     driver = run.add_mutually_exclusive_group(required=True)
     driver.add_argument("--scripted", action="store_true", help="几何轨迹代替 ACT，仅适用于 20 mm 方块")
@@ -38,6 +44,11 @@ def add_commands(parser: argparse.ArgumentParser) -> None:
             "--refine-s", action="store_true", help="单块 S 纠偏，默认关闭。仅悬停或增量 ACT 单次抓取、取放"
         )
     for sub in (demo, scan, preview, run):
+        sub.add_argument(
+            "--validation",
+            action="store_true",
+            help="仅标定验证装盒。实时初检持续等待同批 6/6 帧盒口稳定，Ctrl+C 取消。实机需 --scripted 和口令",
+        )
         sub.add_argument(
             "--until",
             choices=("hover", "grasp", "place"),

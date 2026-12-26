@@ -69,6 +69,7 @@ class Demo:
     def __init__(
         self, count: int, scenario: str = "success", opening: float = 20.0, speed: float = 1.0
     ) -> None:
+        self.validating = False
         self.camera = demo_camera()
         self.arm = ServoArm(DemoFK(), 0, speed)
         self.planner = Planner(self.arm, np.array([3.0, -84.0, 87.0, -80.0, -86.0, 0.0]), opening)
@@ -102,7 +103,9 @@ class Demo:
         return View(top, wrist, stamp, stamp)
 
     def scan(self, until: Until = "place") -> Scene:
-        return observe(self.camera, [self.view().top for _ in range(FRAMES)], 42, until=until)
+        return observe(
+            self.camera, [self.view().top for _ in range(FRAMES)], 42, until=until, validation=self.validating
+        )
 
     def confirm_grip(self) -> bool:
         # 离线模拟不接受人工绕过，缺证据的用例应当失败。

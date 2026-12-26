@@ -16,6 +16,7 @@ import numpy as np
 from .. import hover, hover_trial, joint_ranges, rollout
 from ..calibration import core, visual
 from ..interface import FPS, IMAGE_SHAPE, MODEL_INTERFACE, PICK_TASK, action_request, read_json
+from . import validation
 from .demo import Demo, projection
 from .plan import Planner, Route, rank
 from .policy import ACT, Scripted
@@ -56,23 +57,37 @@ def _selection(
     except ValueError as error:
         if options.until != "place":
             raise
-        try:
+        _diagnostic(camera, frames, height, folder, error)
+        raise
+
+
+def _diagnostic(camera, frames, height, folder, error, *, validating: bool = False):
+    try:
+        if validating:
+            from .top_view import _panel
+
+            info = {"validation": True, "frames": len(frames), "displayed_frame": "last"}
+            image = _panel(
+                frames[-1][:, :, ::-1], camera, height, None, str(error), False,
+                validation=True, review_info=info,
+            )
+            marked = cv2.cvtColor(np.asarray(image), cv2.COLOR_RGB2BGR)
+        else:
             from ..box_check import panel, review
 
             view, info = review(camera, frames, height, coordinate_frame="base")
-            info["selection_error"] = str(error)
-            info["allowed_for_motion"] = False
             reason = (
                 "框内存在未确认的占用，请分开贴靠方块并移除遮挡。" if "不明占用" in str(error) else str(error)
             )
             marked = panel(view, info, reason, mode="diagnostic")
-            if not cv2.imwrite(str(folder / "selection.png"), marked):
-                raise OSError("保存复核图失败")
-            _json(folder / "selection_review.json", info)
-            print("选块未通过，仅供复核", folder / "selection.png")
-        except (ImportError, OSError, ValueError, cv2.error) as diagnostic:
-            print("未生成复核图", diagnostic)
-        raise
+        info["selection_error"] = str(error)
+        info["allowed_for_motion"] = False
+        if not cv2.imwrite(str(folder / "selection.png"), marked):
+            raise OSError("保存复核图失败")
+        _json(folder / "selection_review.json", info)
+        print("选块未通过，仅供复核", folder / "selection.png")
+    except (ImportError, OSError, ValueError, cv2.error) as diagnostic:
+        print("未生成复核图", diagnostic)
 
 
 def _preview(
@@ -125,6 +140,21 @@ def _preview(
         "opening": planner.opening,
         "rim_mm": scene.rim.xy.tolist() if scene.rim else None,
     }
+    if isinstance(scene, validation.ValidationScene):
+        from . import validation_rim
+
+        preview.update(
+            validation=True,
+            rim_colour="blue" if scene.rim.blue else "white",
+            measured_inner_mm=validation_rim.INNER,
+            measured_outer_mm=validation_rim.OUTER,
+            measured_floor_mm=validation_rim.FLOOR,
+            rim_height_mm=validation_rim.HEIGHT,
+            count_reliable=scene.count_reliable,
+            corner_mm=validation.CORNER_MM,
+            candidate_slots_mm=[p.tolist() for p in scene.slots()],
+        )
+        image = scene.show_area(image, camera)
     slot = None
     rejected: dict[int, str] = {}
     try:
@@ -146,6 +176,10 @@ def _preview(
             f"锁定 #{scene.number(route.target)} 顶心像素 {route.target.pixel.round(1)}，张爪 {planner.opening:g}%。"
             f"首块参考路线 {' → '.join(p.phase for p in route.paths)}。"
         )
+        if isinstance(scene, validation.ValidationScene):
+            ranked = scene.ranked_slots(route.target.top_mm[:2])
+            preview["candidate_slots_mm"] = [p.tolist() for p, _ in ranked]
+            preview["candidate_slot_scores"] = [score for _, score in ranked]
         if route.slot is not None:
             print(f"预计投放 XY {route.slot.round(1)} mm，到 H 后复核。")
         return route
@@ -179,6 +213,7 @@ def _preview(
 
 def _demo(args: Namespace, options: Options, folder: Path | None) -> None:
     demo = Demo(options.blocks, args.scenario, args.opening, args.speed)
+    demo.validating = args.validation
     task = Task(demo, demo.planner, Scripted(), options)
     print("离线合成演练，不打开设备。")
     completed = False
@@ -210,6 +245,22 @@ def _demo(args: Namespace, options: Options, folder: Path | None) -> None:
             cv2.imwrite(str(folder / "final.png"), demo.view().top)
 
 
+def _compare_calibration(camera: TopCalibration, scene: Scene, folder: Path, top_digest: str) -> None:
+    """仅 scan 和 preview 在取得稳定场景后调用，本机复核文件不参与执行。"""
+    from .calibration_review import compare
+
+    path = visual.ROOT / "data" / "calibration" / "pick_review.json"
+    if not path.is_file():
+        return
+    report = compare(camera, scene, path, top_digest)
+    _json(folder / "calibration_review.json", report)
+    print(f"只读外参对照 {report['review_id']}。沿用同一桌面高度，差异不代表实测误差，不参与运动。")
+    for name, points in report["alternatives"].items():
+        for label, result in points.items():
+            title = "盒口四角平均像素" if label == "rim_mean_pixel" else f"框外方块 {label.split('_')[-1]}"
+            print(f"  腕摄内参 {name} 对应的候选外参，{title} 水平差 {result['distance_mm']:.1f} mm。")
+
+
 def _scan(
     args: Namespace, options: Options, folder: Path, profile: tuple, ref: dict, rim_height: float
 ) -> None:
@@ -236,7 +287,22 @@ def _scan(
         print("单帧离线复盘，不打开相机或串口。")
     else:
         frames = hover.capture(profile)
-    scene = _selection(trial.setup.camera, frames, rim_height, options, folder, snapshot=bool(args.image))
+    if args.validation:
+        initial = [frames]
+        scene, frames = validation.capture(
+            lambda: initial.pop() if initial else hover.capture(profile),
+            trial.setup.camera,
+            rim_height,
+            minimum=options.blocks,
+            snapshot=bool(args.image),
+            wait_for_rim=not args.image,
+            diagnostic=lambda batch, err: _diagnostic(
+                trial.setup.camera, batch, rim_height, folder, err, validating=True
+            ),
+        )
+        _compare_calibration(trial.setup.camera, scene, folder, profile[3])
+    else:
+        scene = _selection(trial.setup.camera, frames, rim_height, options, folder, snapshot=bool(args.image))
     planner = Planner(trial.setup.arm, trial.ready, args.opening)
     _preview(planner, trial.setup.camera, trial.ready, scene, frames[-1], options, folder)
     print("仅从示教起点试算，未读取当前从臂。")
@@ -319,14 +385,29 @@ def _hardware(
         cameras = stack.enter_context(record_video.open_cameras(specs))
         follower = stack.enter_context(devices.open_follower(cfg))
         fk = hover_trial.ServoFK(follower.bus)
-        turns = WristTurns()
-        rows, _ = hover_trial.sample_pose(
-            follower.bus, fk, arm.robot.id, core.digest(devices.calibration_path(arm)), turns=turns
-        )
+
+        def sample():
+            turns = WristTurns()
+            rows, _ = hover_trial.sample_pose(
+                follower.bus, fk, arm.robot.id, core.digest(devices.calibration_path(arm)), turns=turns
+            )
+            return turns, rows
+
+        turns, rows = validation.wait_park(sample) if args.validation else sample()
         for row in rows:
             row["purpose"] = "pick_park"
         hover_trial.save_rows(folder / "samples.jsonl", rows)
         trial = hover_trial.fit_trial(ref, rows, profile, rows[-1], fk, trial_speed=args.speed)
+        display = None
+        if args.show_top:
+            from .top_view import show_top
+
+            display = stack.enter_context(
+                show_top(
+                    cameras["top"], trial.setup.camera, rim_height,
+                    running=args.mode == "run", validation=args.validation,
+                )
+            )
         state = np.array(rows[-1]["state"])
         raw = turns.planned(rows[-1]["follower_raw"])
         robot = trial.setup.arm
@@ -336,8 +417,36 @@ def _hardware(
         contact_z = height if abs(height - hover_trial.TABLE_Z) <= 5 else None
         if contact_z is not None:
             print("最低指尖接近桌面。执行口令同时确认当前空爪轻触裸桌面。")
-        frames = live.fresh_frames(cameras)
-        scene = _selection(trial.setup.camera, frames, rim_height, options, folder)
+        if args.validation:
+            # 每批重新读故障、力矩和位置，绝不拿旧起姿在等待结束后直接执行。
+            def check_parked() -> None:
+                current = turns.planned(turns.read(follower.bus))
+                if any(abs(current[name] - value) > 5 for name, value in raw.items()):
+                    raise ValueError("等盒口期间从臂已移动，请重新预检")
+
+            def read_parked() -> list[np.ndarray]:
+                check_parked()
+                return live.fresh_frames(cameras, timeout=validation.SCAN_SECONDS)
+
+            scene, frames = validation.capture(
+                read_parked,
+                trial.setup.camera,
+                rim_height,
+                minimum=options.blocks,
+                wait_for_rim=True,
+                progress=display,
+                diagnostic=lambda batch, err: _diagnostic(
+                    trial.setup.camera, batch, rim_height, folder, err, validating=True
+                ),
+            )
+            check_parked()
+            if args.mode == "preview":
+                _compare_calibration(trial.setup.camera, scene, folder, profile[3])
+        else:
+            frames = live.fresh_frames(cameras)
+            scene = _selection(trial.setup.camera, frames, rim_height, options, folder)
+        if display:
+            display("首批稳定画面已取得，正在试算路线" if args.validation else "正在试算路线")
         planner = Planner(robot, trial.ready, args.opening)
         route = _preview(
             planner,
@@ -362,6 +471,8 @@ def _hardware(
                 "路线试算通过，仍有腕部跨圈，未清圈、未上力。" if turns.offsets else "预检通过，六轴未上力。"
             )
             return
+        if display:
+            display("路线已生成。确认、复拍与执行状态请看终端。关闭画面不会停止运动。")
         live.execute(
             follower,
             cameras,
@@ -385,6 +496,14 @@ def run(args: Namespace) -> None:
     if args.mode == "evaluate":
         _evaluate(args, _output(args))
         return
+    if args.validation:
+        if getattr(args, "refine_s", False):
+            raise ValueError("--validation 不能与 --refine-s 同时使用")
+        if args.until != "place" or (args.mode == "run" and (not args.scripted or args.policy)):
+            raise ValueError("--validation 仅用于装盒验证，实机必须使用 --scripted，不能使用 ACT")
+        print("标定验证，白盒或深蓝盒，单批角点上限 7 mm，按可见空位、框边、历史落点和搬运距离选点，允许局部重叠。")
+        if args.mode != "demo" and not getattr(args, "image", None):
+            print("初检持续等待同批 6/6 帧盒口稳定，Ctrl+C 取消。其它识别最多 3 轮，运动仍需 PLACE 确认。")
     options = Options(
         args.until,
         getattr(args, "blocks", 1),
@@ -409,9 +528,10 @@ def run(args: Namespace) -> None:
         _demo(args, options, folder)
         return
     profile = visual.calibration("top", args.round)
-    ref = hover_trial.fixed_reference(
-        (args.measurements or visual.ROOT / "data" / "hover_trial.json").expanduser(), profile
-    )
+    measurements = (args.measurements or visual.ROOT / "data" / "hover_trial.json").expanduser()
+    ref = hover_trial.fixed_reference(measurements, profile)
+    if args.validation:
+        print(f"路线标定采用主摄第 {args.round:03d} 轮和本机接触对照 {measurements}。")
     if args.start:
         ref.update(start=str(args.start.expanduser().resolve()), custom_start=True)
     rim_height = float(profile[1]["box_rim_height_mm"])
@@ -419,8 +539,26 @@ def run(args: Namespace) -> None:
         raise ValueError("本工位白框沿高度配置异常")
     if args.mode == "scan":
         _scan(args, options, folder, profile, ref, rim_height)
-    else:
-        _hardware(args, options, folder, profile, ref, rim_height)
+        return
+    current = folder
+    rechecks = 0
+    scene_replanned = False
+    while True:
+        try:
+            _hardware(args, options, current, profile, ref, rim_height)
+            return
+        except validation.RepreviewError as exc:
+            # 只允许盒沿复拍不稳时反复返回初检。目标或框位改变仍只允许重新规划一次。
+            if not args.validation or args.mode != "run":
+                raise
+            if not isinstance(exc, validation.RimRepreviewError):
+                if scene_replanned:
+                    raise
+                scene_replanned = True
+            rechecks += 1
+            current = folder / ("replan" if rechecks == 1 else f"replan-{rechecks}")
+            current.mkdir(mode=0o700)
+            print(f"原口令已作废。{exc}。返回只读预检，请核对新标记图并重新确认。记录目录 {current}")
 
 
 def _output(args: Namespace) -> Path:

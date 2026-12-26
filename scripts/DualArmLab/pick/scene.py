@@ -11,7 +11,7 @@ import numpy as np
 
 from ..calibration import live_xyz, positions
 from ..calibration.preview_text import _cjk_font, _lines
-from ..hover_vision import FRAMES, SIDE_MM, Cube, candidates
+from ..hover_vision import DEFAULT_FIT_PX, FRAMES, SIDE_MM, Cube, candidates
 from . import interior
 from .self_parts import self_boxes
 
@@ -22,6 +22,7 @@ if TYPE_CHECKING:
     from .plan import Until
 
 
+VALIDATION_OUTSIDE_FIT_PX = 1.5  # 仅标定验证的框外独立单块，含弱光补检。
 MIN_GAP = 48.0  # 张爪所需的平面净空，单位 mm。
 
 
@@ -115,6 +116,9 @@ class Scene:
     @property
     def exclusions(self) -> tuple[np.ndarray, ...]:
         return self.obstacles + self.self_occlusions
+
+    def slots(self) -> list[np.ndarray]:
+        return self.rim.slots(self.inside, len(self.outside) > 1) if self.rim else []
 
     def obstacle_gap(self, xy: np.ndarray) -> float:
         point = tuple(map(float, xy[:2]))
@@ -366,14 +370,35 @@ def observe(
     snapshot: bool = False,
     until: Until = "place",
     rim_samples: list[list[list[float]] | None] | None = None,
+    validation: bool = False,
+    validation_guide: Rim | None = None,
 ) -> Scene:
     """六帧都要确认方块。仅投放要求连续确认框口，单张历史照片只供复盘。"""
     if len(frames) != (1 if snapshot else FRAMES):
         raise ValueError(f"选块需要 {FRAMES} 帧主摄原图")
-    groups, samples = scan_frames(camera, frames, height_mm, until)
+    if validation:
+        from .validation_rim import series
+
+        if until != "place":
+            raise ValueError("标定验证仅支持装盒")
+        samples = series(camera, frames, height_mm, validation_guide)
+        # 放宽的候选必须明确在所有框沿外。框内计数、框边和正式流程保留原阈值。
+        groups = [
+            [
+                c
+                for c in candidates(camera, frame, max_fit_px=VALIDATION_OUTSIDE_FIT_PX)
+                if c.fit_px < DEFAULT_FIT_PX
+                or all(r is not None and r.clearance(c.top_mm) < -SIDE_MM for r in samples)
+            ]
+            for frame in frames
+        ]
+    else:
+        groups, samples = scan_frames(camera, frames, height_mm, until)
     if rim_samples is not None:
         rim_samples.extend(r.xy.tolist() if r is not None else None for r in samples)
-    return assemble(camera, frames, groups, [r for r in samples if r is not None], until)
+    return assemble(
+        camera, frames, groups, [r for r in samples if r is not None], until, validation=validation
+    )
 
 
 def scan_frames(camera, frames, height_mm, until):
@@ -509,10 +534,21 @@ def placement_scene(camera, frames, groups, rims):
     return observed
 
 
-def assemble(camera, frames, groups, rims, until, *, inside_only=False):
+def assemble(camera, frames, groups, rims, until, *, inside_only=False, validation=False):
     """在副本中补检与匹配，避免一个检查的结果污染另一个。"""
     groups = [list(group) for group in groups]
-    if until == "place" and rims:
+    if validation:
+        from .validation import RimNotReadyError, check_burst
+
+        if until != "place":
+            raise ValueError("标定验证仅支持装盒")
+        if not rims or len(rims) < len(frames):
+            raise RimNotReadyError(f"标定验证需要识别完整框口，本批仅 {len(rims)}/{len(frames)} 帧")
+        try:
+            check_burst(rims)
+        except ValueError as exc:
+            raise RimNotReadyError(f"框口 {len(rims)}/{len(frames)} 帧可见，稳定性未通过。{exc}") from exc
+    elif until == "place" and rims:
         if len(rims) < len(frames):
             raise ValueError(f"投放需要连续识别投放框（白框或蓝框），本次仅 {len(rims)}/{len(frames)} 帧，请露出框口四边")
         for current in rims[1:]:
@@ -527,17 +563,31 @@ def assemble(camera, frames, groups, rims, until, *, inside_only=False):
         for group, frame, rim in zip(groups, frames, rims, strict=True):
             rejected = []
             if until == "place":
-                more, rejected = recover(camera, frame, rim, group, inside_only=inside_only)
+                more, rejected = recover(
+                    camera,
+                    frame,
+                    rim,
+                    group,
+                    inside_only=inside_only,
+                    outside_only=validation,
+                    outside_fit_px=VALIDATION_OUTSIDE_FIT_PX if validation else DEFAULT_FIT_PX,
+                )
                 group.extend(more)
-            extra, unknown = interior.inspect(camera, frame, rim, group)
             boxes.update(rejected)
-            if rejected:
-                components.append(self_boxes(frame, set(rejected)))
-            group.extend(extra)
-            warnings.append(unknown)
+            if not validation:
+                extra, unknown = interior.inspect(camera, frame, rim, group)
+                group.extend(extra)
+                warnings.append(unknown)
+                if rejected:
+                    components.append(self_boxes(frame, set(rejected)))
     if not inside_only and (until != "place" or not rims):
         for frame, group in zip(frames, groups, strict=True):
             boxes.update(outside_obstacles(frame, group, rims))
+    if validation:
+        from .validation import build_scene
+
+        # 标定验证保留所有未解释投影，正式流程继续使用六帧机身识别及遮挡检查。
+        return build_scene(camera, frames, groups, rims, _footprints(camera, boxes))
     confirmed = set()
     if len(components) == len(frames) == FRAMES and all(len(row) == 2 for row in components):
         # 每帧都须独立认出整套组件，且两处包围框在整组内稳定。
@@ -547,6 +597,12 @@ def assemble(camera, frames, groups, rims, until, *, inside_only=False):
     obstacles = _footprints(camera, boxes - confirmed)
     occlusions = _footprints(camera, confirmed)
     unresolved = interior.summarize(warnings)
+    cubes = stable_cubes(groups)
+    scene = Scene.classify(cubes, rims[:1] if until == "place" else rims)
+    return replace(scene, unresolved=unresolved, obstacles=obstacles, self_occlusions=occlusions)
+
+
+def stable_cubes(groups: Sequence[Sequence[Cube]]) -> tuple[Cube, ...]:
     first = sorted(groups[0], key=lambda c: tuple(c.pixel))
     samples = [match(first, group) for group in groups]
     cubes = []
@@ -560,8 +616,7 @@ def assemble(camera, frames, groups, rims, until, *, inside_only=False):
                 max(c.fit_px for c in hits),
             )
         )
-    scene = Scene.classify(cubes, rims[:1] if until == "place" else rims)
-    return replace(scene, unresolved=unresolved, obstacles=obstacles, self_occlusions=occlusions)
+    return tuple(cubes)
 
 
 def annotate(
@@ -645,7 +700,8 @@ def annotate(
     )
     y = 81
     if scene.unresolved:
-        draw.text((x, y), "橙框内数量待核对，暂停投放", font=face, fill="#FFBC52")
+        warning = "橙框计数待核对，绿色为可投中心" if slot is not None else "橙框内数量待核对，暂停投放"
+        draw.text((x, y), warning, font=face, fill="#FFBC52")
         y += 33
     for row, reason in zip(scores, lines, strict=True):
         draw.line((x, y - 7, x + 309, y - 7), fill="#344558")

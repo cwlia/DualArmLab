@@ -5,7 +5,7 @@ from __future__ import annotations
 import cv2
 import numpy as np
 
-from ..hover_vision import SIDE_MM, Cube, fit_contour
+from ..hover_vision import DEFAULT_FIT_PX, SIDE_MM, Cube, fit_contour
 from . import rim_check as rc
 
 
@@ -152,7 +152,9 @@ def _refit_pair(camera, gray, contour, seeds):
     return _joint_fit(camera, gray, contour, initial)
 
 
-def recover(camera, image, rim, known, *, inside_only=False):
+def recover(
+    camera, image, rim, known, *, inside_only=False, outside_only=False, outside_fit_px: float = DEFAULT_FIT_PX
+):
     """弱光下二次分割。只采用整图中未被框沿截断的轮廓，不从裁切后的区域估计完整形状。"""
     from . import box_review as br
 
@@ -179,9 +181,13 @@ def recover(camera, image, rim, known, *, inside_only=False):
         if old:
             continue
         inside = all(cv2.pointPolygonTest(quad, tuple(map(float, pt)), True) > 2 for pt in contour[:, 0])
+        if inside and outside_only:
+            continue
         if not inside and (inside_only or not br._separate(contour, rim)):
             continue
-        single = fit_contour(camera, contour, gray, 60)
+        single = fit_contour(
+            camera, contour, gray, 60, max_fit_px=DEFAULT_FIT_PX if inside else outside_fit_px
+        )
         group = [single] if single is not None else []
         # 近似实心长条可能有两个小缺口，只允许作为待复核占用。
         if not group and area < 0.94 * cv2.contourArea(cv2.convexHull(contour)):

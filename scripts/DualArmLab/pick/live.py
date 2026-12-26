@@ -22,6 +22,7 @@ from ..hover_vision import FRAMES
 from ..interface import FPS, PICK_SPEEDS, action_request
 from ..joints import JOINTS
 from ..motion_log import MotionLog
+from . import validation
 from .policy import MAX_SKEW_NS, Feedback, View
 from .report import record_result
 from .scene import Scene, observe
@@ -76,15 +77,15 @@ def _terminal_line() -> str:
     return line.decode(errors="replace") if line.endswith(b"\n") else "\n"
 
 
-def _confirm_start(word: str, panel: Panel | None) -> bool:
-    prompt = f"45 秒内输入 {word} 并回车，其余取消 > "
+def _confirm_start(word: str, panel: Panel | None, seconds: int = 45) -> bool:
+    prompt = f"{seconds} 秒内输入 {word} 并回车，其余取消 > "
     if panel is None:
         start = time.monotonic()
-        return input(prompt).strip() == word and time.monotonic() - start <= 45
+        return input(prompt).strip() == word and time.monotonic() - start <= seconds
     termios.tcflush(sys.stdin, termios.TCIFLUSH)
     print(prompt, end="", flush=True)
     _notify(panel, "confirm", f"核对标记图、空爪和路径清空后，在现场终端输入 {word}。", word)
-    deadline = time.monotonic() + 45
+    deadline = time.monotonic() + seconds
     while (remaining := deadline - time.monotonic()) > 0:
         _check(panel)
         if select.select([sys.stdin], [], [], min(0.05, remaining))[0]:
@@ -107,17 +108,17 @@ def snapshot(cameras: dict[str, OpenCVCamera]) -> View:
     return View(*images, *stamps)
 
 
-def fresh_frames(cameras: dict[str, OpenCVCamera]) -> list[np.ndarray]:
-    """静止选块和复拍时跳过迟到帧，整批共用两秒期限。运动循环不在这里等图。"""
+def fresh_frames(cameras: dict[str, OpenCVCamera], *, timeout: float = 2.0) -> list[np.ndarray]:
+    """静止选块和复拍时跳过迟到帧，整批共用期限。运动循环不在这里等图。"""
     start = time.perf_counter_ns()
     last = start
     images = []
     while len(images) < FRAMES:
         view = snapshot(cameras)
         now = time.perf_counter_ns()
-        if now - start > 2_000_000_000:
+        if now - start > timeout * 1e9:
             raise ValueError(
-                f"双摄采图超时，2 秒内取得 {len(images)}/{FRAMES} 帧。"
+                f"双摄采图超时，{timeout:g} 秒内取得 {len(images)}/{FRAMES} 帧。"
                 f"最新主摄画面距现在 {(now - view.top_ns) / 1e6:.1f} ms，"
                 f"腕摄 {(now - view.wrist_ns) / 1e6:.1f} ms，要求均不超过 {MAX_SKEW_NS / 1e6:g} ms"
             )
@@ -202,11 +203,13 @@ class Live:
         folder: Path,
         *,
         scripted: bool = False,
+        validating: bool = False,
         panel: Panel | None = None,
         confirm_pick: bool = False,
     ) -> None:
         self.panel = panel
         self.confirm_pick = confirm_pick
+        self.validating = validating
         self.arm = arm
         self.planner = planner
         self.camera = camera
@@ -238,6 +241,8 @@ class Live:
             phase = str(values["phase"])
             _notify(self.panel, "running", f"正在执行 {phase}", phase)
             print("  →", values["phase"], flush=True)
+        elif name == "placement_unverified":
+            print("框内新增数量待核对，本次不计成功，记录实际松爪位置。", flush=True)
         elif name == "j6_contact":
             print(
                 f"J6 已切到夹持保持，实测开度 {values['opening']:.2f}%，"
@@ -258,7 +263,7 @@ class Live:
             }.get(name)
             if message:
                 _notify(self.panel, "running", message, name)
-        if name in ("S", "handoff", "release_authorized", "placed"):
+        if name in ("S", "handoff", "release_authorized", "placed", "placement_unverified"):
             self.image_index += 1
             view = self.view()
             prefix = f"{self.image_index:02d}-{name}"
@@ -375,6 +380,15 @@ class Live:
         return future.result()
 
     def scan(self, until: Until) -> Scene:
+        if self.validating:
+            # 仅撤回空爪后静止采图。等待期间仍按原节拍读状态并保护，运动异常不会被重试。
+            return self.compute(
+                lambda: validation.capture(
+                    lambda: fresh_frames(self.cameras, timeout=validation.SCAN_SECONDS),
+                    self.camera,
+                    self.rim_height,
+                )[0]
+            )
         return self.compute(lambda: check_camera(self.cameras, self.camera, self.rim_height, until))
 
     def _ask(self, prompt: str, word: str) -> bool:
@@ -453,6 +467,11 @@ def execute(
     options.check_driver(driver, planner)
     if not sys.stdin.isatty() or trial.setup.camera.intrinsics.source != "real":
         raise ValueError("需要现场交互终端及实机主摄标定")
+    validating = isinstance(scene, validation.ValidationScene)
+    if validating and (
+        driver.name != "scripted" or options.until != "place" or policy_path or options.refine_s or panel is not None
+    ):
+        raise ValueError("验证场景不能用于 ACT 或其它模式")
     bus = follower.bus
     guard._check_calibration(bus, "从臂")
     steps = guard._step_counts(bus, follower.config.max_relative_target)
@@ -469,7 +488,10 @@ def execute(
         print("本轮不投放。确认后复拍方块，白框仅用于排除框内块和检查净空。")
     print("六轴将上力。全程看护，可立即断电。Ctrl+C 中断并卸力，手臂和物体可能下落。")
     word = {"hover": "HOVER", "grasp": "GRASP", "place": "PLACE"}[options.until]
-    if not _confirm_start(word, panel):
+    if validating:
+        print("标定验证。核实框口和 B 落点，允许局部重叠，未确认入框只记待核对。")
+        print("相机不能测堆高。仅在物块未高出框沿且能全程看护时确认，发现突出立即停止。")
+    if not _confirm_start(word, panel, 60 if validating else 45):
         print("已取消，未上力。")
         return
     _notify(panel, "running", "已收到启动口令，正在复拍与检查起点，尚未上力。", "recheck")
@@ -484,9 +506,33 @@ def execute(
         "passed": False,
     }
     try:
-        fresh = check_camera(cameras, trial.setup.camera, rim_height, options.until, rim_samples=samples)
+        if validating:
+            try:
+                fresh, _ = validation.capture(
+                    lambda: fresh_frames(cameras, timeout=validation.SCAN_SECONDS),
+                    trial.setup.camera,
+                    rim_height,
+                    samples=samples,
+                    guide=scene.rim,
+                )
+            except validation.RimNotReadyError as exc:
+                # 不能拿旧口令一直等到未来某个时刻突然上力。回到只读初检并重新确认。
+                raise validation.RimRepreviewError(str(exc)) from exc
+        else:
+            fresh = check_camera(cameras, trial.setup.camera, rim_height, options.until, rim_samples=samples)
+        if validating and scene.rim is not None and fresh.rim is not None:
+            from .scene import _align
+
+            delta = _align(fresh.rim.xy, scene.rim.xy) - scene.rim.xy
+            report["inner_rim_delta_mm"] = np.linalg.norm(delta, axis=1).tolist()
+            print(f"实测尺寸模型复核。内沿角点最大差 {max(report['inner_rim_delta_mm']):.2f} mm，允许 5 mm。")
         report["fresh_cubes_mm"] = [c.top_mm.tolist() for c in fresh.outside + fresh.inside]
-        scene = planner.recheck(scene, fresh, route, options.until)
+        try:
+            scene = planner.recheck(scene, fresh, route, options.until)
+        except ValueError as exc:
+            if validating:
+                raise validation.RepreviewError(str(exc)) from exc
+            raise
         report["passed"] = True
     except (ValueError, RuntimeError, OSError) as exc:
         report["error"] = str(exc)
@@ -510,6 +556,7 @@ def execute(
             opening=planner.opening,
             setup_id=trial.setup.camera.intrinsics.calibration_id,
             j3_offset=planner.arm.offset,
+            **({"validation": True} if validating else {}),
         )
         if panel is None and turns is not None:
             turns.recover(bus, raw, log)
@@ -533,6 +580,7 @@ def execute(
                 rim_height,
                 folder,
                 scripted=driver.name == "scripted",
+                validating=validating,
                 panel=panel,
                 confirm_pick=panel is not None and options.refined_grasp,
             )

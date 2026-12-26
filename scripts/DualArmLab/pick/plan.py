@@ -12,6 +12,7 @@ from ..hover_trial import TABLE_Z, TRIAL_GAP_MM
 from ..hover_vision import SIDE_MM, Cube
 from ..interface import FPS
 from .scene import MIN_GAP, Scene, distance
+from .validation import ValidationScene
 
 if TYPE_CHECKING:
     from ..hover_plan import Arm
@@ -23,6 +24,17 @@ PICK_Z = TABLE_Z + 12
 TRANSFER_Z = TABLE_Z + 94
 OPEN = 20.0
 GRIP = 10.0
+
+
+def check_drop_height(tips: np.ndarray, scene: ValidationScene) -> None:
+    """只做几何估算。按框沿和两层平放方块的较高者留余量，单目图像不能证明堆高。"""
+    if scene.rim is None or not np.isfinite(tips).all() or not np.isfinite(scene.rim.height_mm):
+        raise ValueError("验证下降缺少有效框高或指尖位置")
+    ceiling = max(scene.rim.height_mm, 2 * SIDE_MM)
+    # 以较低指尖再扣除抓取时的标称离桌高度，给方块底面保留至少 3 mm 估算间隙。
+    bottom = float(np.min(tips[..., 2]) - PICK_Z)
+    if bottom < ceiling + 3:
+        raise ValueError(f"验证下降净空不足，估算方块底面距桌 {bottom:.1f} mm，至少需要 {ceiling + 3:g} mm")
 
 
 @dataclass(frozen=True)
@@ -129,6 +141,8 @@ class Planner:
             if len(path.q) > 1:
                 self.arm.check_speed(path.q, tips.mean(axis=1))
             low = tips[:, :, 2].min(axis=1) - TABLE_Z
+            if isinstance(scene, ValidationScene) and path.phase == "lower":
+                check_drop_height(tips, scene)
             xy = tips[:, :, :2]
             if path.phase != "ready" and low.min() < 5:
                 raise ValueError(f"{path.phase} 指尖过低")
@@ -171,6 +185,12 @@ class Planner:
     def recheck(self, scene: Scene, fresh: Scene, route: Route, until: Until) -> Scene:
         """投放复核框位。悬停和抓取只按已见框沿复核张爪空间和整段路线。"""
         if until == "place":
+            if isinstance(scene, ValidationScene):
+                if not isinstance(fresh, ValidationScene):
+                    raise ValueError("复拍模式与验证模式不一致")
+                combined = scene.recheck(fresh, route)
+                self.check(route.paths, combined, route.target)
+                return combined
             scene.check(fresh)
             return scene
         scene, fresh = scene.share_obstacle(fresh)
@@ -217,7 +237,11 @@ class Planner:
         scene.require_resolved()
         if not scene.rim or scene.rim.clearance(slot) < 20:
             raise ValueError("框口内无有效释放点")
-        if any(np.linalg.norm(c.top_mm[:2] - slot) < 31 for c in scene.inside):
+        if isinstance(scene, ValidationScene) and not scene.safe_slot(slot):
+            raise ValueError("验证落点缺少可信空位或距框边过近")
+        if not isinstance(scene, ValidationScene) and any(
+            np.linalg.norm(c.top_mm[:2] - slot) < 31 for c in scene.inside
+        ):
             raise ValueError("投放点已被占用")
         carry = self._line(start, np.r_[slot, TRANSFER_Z], (78, 74, 70, 66, 62))
         drop_z = TABLE_Z + scene.rim.height_mm + 18
@@ -260,9 +284,14 @@ class Planner:
         """从实测持物姿态重规划。先试预览位置，补偿后任一段不可用就换同框空位。"""
         if scene.rim is None or route.slot is None:
             raise ValueError("缺少已确认的白框或投放点")
-        slots = scene.rim.slots(scene.inside, len(scene.outside) > 1)
+        if isinstance(scene, ValidationScene):
+            slots = scene.slots(self.arm.forward(pose).mean(axis=0)[:2])
+            if scene.safe_slot(route.slot):
+                slots = [route.slot] + [p for p in slots if not np.allclose(p, route.slot)]
+        else:
+            slots = sorted(scene.slots(), key=lambda xy: np.linalg.norm(xy - route.slot))
         failures = []
-        for slot in sorted(slots, key=lambda xy: np.linalg.norm(xy - route.slot)):
+        for slot in slots:
             try:
                 reference = self.place(pose, scene, route.target, slot)
                 if not np.any(offset):
@@ -290,7 +319,9 @@ class Planner:
         self.check(approach + pick, scene, target)
         if until != "place":
             return Route(target, score, approach, pick, [], None, self.arm.offset)
-        if len(scene.outside) > 1 or scene.inside:
+        if isinstance(scene, ValidationScene):
+            slots = scene.slots(target.top_mm[:2])
+        elif len(scene.outside) > 1 or scene.inside:
             slots = sorted(slots, key=lambda p: np.linalg.norm(p - target.top_mm[:2]))
         reason = "没有可用投放位置"
         for slot in slots:
@@ -319,7 +350,7 @@ class Planner:
             scene.require_resolved()
             if scene.rim is None:
                 raise ValueError("未定位到白框，请露出框口四边")
-            slots = scene.rim.slots(scene.inside, len(scene.outside) > 1)
+            slots = scene.slots()
             if not slots:
                 raise ValueError("白框没有可用投放位置")
         reasons = []
